@@ -5,7 +5,11 @@ MODULES := src/gnuai-core src/gnuai-neuron src/gnuai-orch src/gnuai-db src/gnuai
 all: modules userspace
 
 modules:
-	@for m in $(MODULES); do $(MAKE) -C $$m KDIR=$(KDIR) || exit 1; done
+	@$(MAKE) -C src/gnuai-core KDIR=$(KDIR) || exit 1
+	@for m in src/gnuai-neuron src/gnuai-orch src/gnuai-db src/gnuai-fs; do \
+		$(MAKE) -C $$m KDIR=$(KDIR) \
+		KBUILD_EXTRA_SYMBOLS=$(CURDIR)/src/gnuai-core/Module.symvers || exit 1; \
+	done
 
 userspace:
 	$(MAKE) -C src/user

@@ -1,0 +1,1 @@
+savedcmd_/home/claire/GNU-AI/GNU-Linux/src/gnuai-fs/gnuai_fs.mod := printf '%s\n'   gnuai_fs.o | awk '!x[$$0]++ { print("/home/claire/GNU-AI/GNU-Linux/src/gnuai-fs/"$$0) }' > /home/claire/GNU-AI/GNU-Linux/src/gnuai-fs/gnuai_fs.mod

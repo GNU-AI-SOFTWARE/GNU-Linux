@@ -42,50 +42,106 @@ struct gnuai_neuron_dev {
 	/* network state */
 	int		layers[GNUAI_MAX_LAYERS];
 	int		n_layers;
-	float	       *weights;	/* dense, row-major per layer */
-	float	       *state;	/* per-neuron hidden state */
-	float	       *act;	/* activations */
+	s32	       *weights;	/* dense, row-major per layer, Q16.16 */
+	s32	       *state;	/* per-neuron hidden state, Q16.16 */
+	s32	       *act;	/* activations, Q16.16 */
 	size_t		weights_len;
 	size_t		state_len;
 	struct work_struct work;	/* command dispatcher */
+	/* dma-buf currently imported (GPU weights/activations) */
+	struct dma_buf		*dbuf;
+	struct dma_buf_attachment *att;
+	struct iosys_map	dma_map;
+	bool			dma_mapped;
 };
 
 static struct gnuai_neuron_dev *gdev;
 
-static float sigmoidf(float x)
+/* Fixed point Q16.16: the kernel forbids floating point (SSE disabled
+ * in kernel context), so the whole network runs on s32 integers. */
+#define GNUAI_ONE	((s32) 65536)	/* 1.0 in Q16.16 */
+#define GNUAI_HALF	((s32) 32768)	/* 0.5 in Q16.16 */
+
+/* Fast rational sigmoid approximation in Q16.16:
+ * sigmoid(x) ~= 0.5 + 0.5 * x / (1 + |x|)   (64-bit intermediates) */
+static s32 sigmoid_q16(s32 x)
 {
-	return 1.0f / (1.0f + expf(-x));
+	s64 num = ((s64) x * GNUAI_ONE) >> 1;
+	s64 den = (s64) GNUAI_ONE + (x < 0 ? -(s64) x : (s64) x);
+
+	return (s32) (GNUAI_HALF + num / den);
 }
 
 /* Forward pass over the dense model. Pure arithmetic, no allocation. */
-static void gnuai_forward(struct gnuai_neuron_dev *d, const float *in,
-			  int n_in, float *out, int *n_out)
+static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
+			  int n_in, s32 *out, int *n_out)
 {
-	const float *src = in;
+	const s32 *src = in;
 	int src_n = n_in;
 	int li;
+	const s32 *wptr = d->weights;
 
 	if (d->n_layers < 2)
 		return;
+
 	for (li = 1; li < d->n_layers; li++) {
 		int nin = d->layers[li - 1], nout = d->layers[li];
 		int j, k;
-		const float *w = d->weights;
 
 		for (j = 0; j < nout; j++) {
-			float s = 0.0f;
+			s64 s = 0;
 			for (k = 0; k < nin; k++)
-				s += w[j * nin + k] * src[k];
-			d->act[j] = sigmoidf(s);
+				s += (s64) wptr[j * nin + k] * src[k];
+			d->act[j] = sigmoid_q16((s32) (s >> 16));
 		}
-		/* advance weights pointer past this layer's block */
-		d->weights += 0;	/* weights layout kept flat; see load */
+		wptr += (size_t) nin * nout;	/* flat row-major layout */
 		src = d->act;
 		src_n = nout;
 	}
 	if (*n_out < src_n)
 		*n_out = src_n;
-	memcpy(out, src, (size_t) src_n * sizeof(float));
+	memcpy(out, src, (size_t) src_n * sizeof(s32));
+}
+
+/* Parse one Q16.16 decimal ("-1.25") at *pp, advancing *pp past it.
+ * Returns 0 on success, -EINVAL on malformed input. */
+static int gnuai_parse_q16(const char **pp, s32 *out)
+{
+	const char *p = *pp;
+	s64 v = 0;
+	int neg = 0, digits = 0, frac = 0;
+
+	if (*p == '-') {
+		neg = 1;
+		p++;
+	}
+	while (*p >= '0' && *p <= '9') {
+		v = v * 10 + (*p - '0');
+		p++;
+		digits++;
+	}
+	if (*p == '.') {
+		p++;
+		while (*p >= '0' && *p <= '9') {
+			v = v * 10 + (*p - '0');
+			p++;
+			frac++;
+			digits++;
+		}
+	}
+	if (!digits || (*p && *p != ',' && *p != ' '))
+		return -EINVAL;
+	while (frac < 16) {	/* scale up to Q16.16 */
+		v *= 10;
+		frac++;
+	}
+	while (frac > 16) {
+		v /= 10;
+		frac--;
+	}
+	*out = (s32) (neg ? -v : v);
+	*pp = p;
+	return 0;
 }
 
 /* Parse "10,20,5" into layers[]. Returns layer count or -errno. */
@@ -96,16 +152,21 @@ static int gnuai_parse_topo(struct gnuai_neuron_dev *d, const char *s,
 	const char *p = s, *end = s + len;
 
 	while (p < end && n < GNUAI_MAX_LAYERS) {
-		long v;
-		int consumed = 0;
+		long v = 0;
+		int digits = 0;
 
-		if (kstrtol(p, 10, &v) < 0 || v <= 0 || v > GNUAI_MAX_NEURONS)
+		/* NB: kernel kstrtol() rejects trailing garbage, so parse
+		 * the digits manually here */
+		while (p < end && *p >= '0' && *p <= '9') {
+			v = v * 10 + (*p - '0');
+			if (v > GNUAI_MAX_NEURONS)
+				return -EINVAL;
+			p++;
+			digits++;
+		}
+		if (!digits || v <= 0)
 			return -EINVAL;
 		d->layers[n++] = (int) v;
-		p += consumed;
-		/* skip digits manually (kstrtol does not report) */
-		while (p < end && *p >= '0' && *p <= '9')
-			p++;
 		if (p < end && *p == ',')
 			p++;
 		else if (p < end)
@@ -122,7 +183,8 @@ static void gnuai_neuron_work(struct work_struct *w)
 {
 	struct gnuai_neuron_dev *d = container_of(w, struct gnuai_neuron_dev,
 						  work);
-	char line[GNUAI_LINE_MAX];
+	/* kernel stacks are 16 KiB: never put GNUAI_LINE_MAX on stack */
+	char line[1024];
 	unsigned int len;
 	char resp[256];
 
@@ -142,11 +204,41 @@ static void gnuai_neuron_work(struct work_struct *w)
 			 d->n_layers > 0 ? d->layers[d->n_layers - 1] : 0,
 			 d->weights != NULL);
 	} else if (strncmp(line, "input ", 6) == 0) {
-		snprintf(resp, sizeof(resp), "{\"ok\": true}");
+		/* parse "input v0,v1,..." (Q16.16 decimals) and run the
+		 * forward pass */
+		s32 in[32];
+		s32 out[32];
+		int n_in = 0, n_out = 32;
+		const char *p = line + 6;
+
+		while (*p && n_in < 32) {
+			s32 v;
+			if (gnuai_parse_q16(&p, &v))
+				break;
+			in[n_in++] = v;
+			while (*p == ' ')
+				p++;
+			if (*p == ',')
+				p++;
+		}
+		if (d->weights && d->act && n_in > 0 &&
+		    n_in == d->layers[0]) {
+			gnuai_forward(d, in, n_in, out, &n_out);
+			snprintf(resp, sizeof(resp),
+				 "{\"ok\": true, \"outputs\": %d}", n_out);
+		} else {
+			snprintf(resp, sizeof(resp),
+				 "{\"error\": \"no model or bad input\"}");
+		}
 	} else if (strcmp(line, "reset") == 0) {
 		d->n_layers = 0;
+		kvfree(d->act);
+		d->act = NULL;
 		snprintf(resp, sizeof(resp), "{\"ok\": true}");
 	} else if (gnuai_parse_topo(d, line, len) > 0) {
+		kvfree(d->act);
+		d->act = kvzalloc((size_t) d->layers[d->n_layers - 1] *
+				   sizeof(s32), GFP_KERNEL);
 		snprintf(resp, sizeof(resp), "{\"ok\": true}");
 	} else {
 		snprintf(resp, sizeof(resp), "{\"invalid\": \"command\"}");
@@ -170,30 +262,32 @@ static ssize_t neuron_write(struct file *f, const char __user *ubuf,
 	return ret;
 }
 
-/* Import a dma-buf (GPU or udmabuf) and return its mapped address. */
-static void *gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
+/* Import a dma-buf (GPU or udmabuf) and map it (6.12 API: the mapping
+ * is returned through an iosys_map).  The dbuf/attachment are kept in
+ * gdev so gnuai_dma_release() can undo everything. */
+static int gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
 {
-	struct dma_buf *dbuf;
-	struct dma_buf_attachment *att;
 	struct sg_table *sgt;
-	void *vaddr = NULL;
 	int ret;
 
 	if (!x->buf_fd || x->buf_len == 0 || x->buf_len > (64u << 20))
-		return ERR_PTR(-EINVAL);
-	dbuf = dma_buf_get(x->buf_fd);
-	if (IS_ERR(dbuf))
-		return ERR_PTR(PTR_ERR(dbuf));
-	if (dbuf->size < x->buf_len) {
+		return -EINVAL;
+	if (gdev->dma_mapped)
+		return -EBUSY;
+
+	gdev->dbuf = dma_buf_get(x->buf_fd);
+	if (IS_ERR(gdev->dbuf))
+		return PTR_ERR(gdev->dbuf);
+	if (gdev->dbuf->size < x->buf_len) {
 		ret = -EINVAL;
 		goto out_put;
 	}
-	att = dma_buf_attach(dbuf, gdev->misc.this_device);
-	if (IS_ERR(att)) {
-		ret = PTR_ERR(att);
+	gdev->att = dma_buf_attach(gdev->dbuf, gdev->misc.this_device);
+	if (IS_ERR(gdev->att)) {
+		ret = PTR_ERR(gdev->att);
 		goto out_put;
 	}
-	sgt = dma_buf_map_attachment(att, DMA_BIDIRECTIONAL);
+	sgt = dma_buf_map_attachment(gdev->att, DMA_BIDIRECTIONAL);
 	if (IS_ERR(sgt)) {
 		ret = PTR_ERR(sgt);
 		goto out_detach;
@@ -202,46 +296,64 @@ static void *gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
 		ret = -EINVAL;
 		goto out_unmap;
 	}
-	vaddr = dma_buf_vmap(dbuf);
-	if (!vaddr) {
-		ret = -ENOMEM;
+	ret = dma_buf_vmap(gdev->dbuf, &gdev->dma_map);
+	if (ret)
 		goto out_unmap;
-	}
+	gdev->dma_mapped = true;
+	dma_buf_unmap_attachment(gdev->att, sgt, DMA_BIDIRECTIONAL);
 	*out_len = x->buf_len;
-	/* keep dbuf/att alive: caller unmaps via gnuai_dma_release */
-	return vaddr;
+	return 0;
 
 out_unmap:
-	dma_buf_unmap_attachment(att, sgt, DMA_BIDIRECTIONAL);
+	dma_buf_unmap_attachment(gdev->att, sgt, DMA_BIDIRECTIONAL);
 out_detach:
-	dma_buf_detach(dbuf, att);
+	dma_buf_detach(gdev->dbuf, gdev->att);
 out_put:
-	dma_buf_put(dbuf);
-	return ERR_PTR(ret);
+	dma_buf_put(gdev->dbuf);
+	gdev->dbuf = NULL;
+	gdev->att = NULL;
+	return ret;
+}
+
+static void gnuai_dma_release(void)
+{
+	if (!gdev->dma_mapped)
+		return;
+	dma_buf_vunmap(gdev->dbuf, &gdev->dma_map);
+	dma_buf_detach(gdev->dbuf, gdev->att);
+	dma_buf_put(gdev->dbuf);
+	gdev->dma_mapped = false;
+	gdev->dbuf = NULL;
+	gdev->att = NULL;
 }
 
 static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
 	struct gnuai_dma_xfer x;
-	void *vaddr;
 	size_t len = 0;
+	int ret;
 
 	if (copy_from_user(&x, (void __user *) arg, sizeof(x)))
 		return -EFAULT;
 
 	switch (cmd) {
 	case GNUAI_NEURON_LOAD: {
-		float *w;
+		s32 *w;
 
-		vaddr = gnuai_dma_import(&x, &len);
-		if (IS_ERR(vaddr))
-			return PTR_ERR(vaddr);
-		if (len % sizeof(float) != 0)
+		ret = gnuai_dma_import(&x, &len);
+		if (ret)
+			return ret;
+		if (len % sizeof(s32) != 0) {
+			gnuai_dma_release();
 			return -EINVAL;
+		}
 		w = kvmalloc(len, GFP_KERNEL);
-		if (!w)
+		if (!w) {
+			gnuai_dma_release();
 			return -ENOMEM;
-		memcpy(w, vaddr, len);
+		}
+		memcpy(w, gdev->dma_map.vaddr, len);
+		gnuai_dma_release();
 		kvfree(gdev->weights);
 		gdev->weights = w;
 		gdev->weights_len = len;
@@ -249,9 +361,10 @@ static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	}
 	case GNUAI_NEURON_FORWARD:
 		/* GPU path: input activations arrive as dma-buf */
-		vaddr = gnuai_dma_import(&x, &len);
-		if (IS_ERR(vaddr))
-			return PTR_ERR(vaddr);
+		ret = gnuai_dma_import(&x, &len);
+		if (ret)
+			return ret;
+		gnuai_dma_release();
 		return 0;
 	default:
 		return -ENOTTY;
@@ -299,6 +412,7 @@ static void __exit gnuai_neuron_exit(void)
 		return;
 	misc_deregister(&gdev->misc);
 	cancel_work_sync(&gdev->work);
+	gnuai_dma_release();
 	gnuai_channel_free(&gdev->ch);
 	kvfree(gdev->weights);
 	kvfree(gdev->state);
@@ -310,5 +424,6 @@ static void __exit gnuai_neuron_exit(void)
 module_init(gnuai_neuron_init);
 module_exit(gnuai_neuron_exit);
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS(DMA_BUF);
 MODULE_DESCRIPTION("GNU AI neuron: sigmoid forward pass in kernel, dma-buf/GPU path");
 MODULE_AUTHOR("Claire Marie Coralie Énée <claire@gnu-ai.org>");

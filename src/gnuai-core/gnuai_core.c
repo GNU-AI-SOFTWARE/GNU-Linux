@@ -68,15 +68,19 @@ int gnuai_channel_push_in(struct gnuai_channel *ch, const char *buf,
 	if (memchr(buf, '\n', len) && len > 1)
 		return -EINVAL;
 
+	unsigned int done;
+
 	mutex_lock(&ch->lock);
 	room = kfifo_avail(&ch->in);
 	if (len + 1 > room) {
 		mutex_unlock(&ch->lock);
 		return -ENOSPC;
 	}
-	kfifo_in(&ch->in, buf, len);
-	kfifo_in(&ch->in, "\n", 1);
+	done = kfifo_in(&ch->in, buf, len);
+	done += kfifo_in(&ch->in, "\n", 1);
 	mutex_unlock(&ch->lock);
+	if (done != len + 1)
+		return -ENOSPC;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(gnuai_channel_push_in);
@@ -89,15 +93,19 @@ int gnuai_channel_push_out(struct gnuai_channel *ch, const char *buf,
 	if (!ch || !buf || len == 0 || len > GNUAI_LINE_MAX)
 		return -EINVAL;
 
+	unsigned int done;
+
 	mutex_lock(&ch->lock);
 	room = kfifo_avail(&ch->out);
 	if (len + 1 > room) {
 		mutex_unlock(&ch->lock);
 		return -ENOSPC;
 	}
-	kfifo_in(&ch->out, buf, len);
-	kfifo_in(&ch->out, "\n", 1);
+	done = kfifo_in(&ch->out, buf, len);
+	done += kfifo_in(&ch->out, "\n", 1);
 	mutex_unlock(&ch->lock);
+	if (done != len + 1)
+		return -ENOSPC;
 	wake_up_interruptible(&ch->wq);
 	return 0;
 }
@@ -125,7 +133,10 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	tmp = kmalloc(n, GFP_KERNEL);
 	if (!tmp)
 		return -ENOMEM;
-	kfifo_out(&ch->out, tmp, n);
+	if (kfifo_out(&ch->out, tmp, n) != n) {
+		kfree(tmp);
+		return -EIO;
+	}
 	if (copy_to_user(ubuf, tmp, n)) {
 		/* data lost from the fifo but not delivered: report short */
 		kfree(tmp);

@@ -59,11 +59,41 @@ print("gnuaictl protocol OK")
 PYEOF
 rm -f /tmp/gnuai-test-node.fifo
 
-say "== KUnit smoke (if kernel tree present)"
+say "== module build (if kernel headers present)"
 if [ -d /lib/modules/$(uname -r)/build ]; then
     make -C "$TOP" modules >/dev/null 2>&1 || fail "module build"
 else
     say "SKIP: no kernel headers on this host (modules build in CI)"
+fi
+
+say "== live module smoke (if root)"
+if [ "$(id -u)" = 0 ] && [ -e "$TOP/src/gnuai-core/gnuai_core.ko" ]; then
+    for m in gnuai-core/gnuai_core gnuai-neuron/gnuai_neuron \
+             gnuai-orch/gnuai_orch gnuai-db/gnuai_db gnuai-fs/gnuai_fs; do
+        insmod "$TOP/src/$m.ko" || { say "SKIP: insmod $m refused"; break; }
+    done
+    if [ -e /dev/gnuai-neuron ]; then
+        R=$("$TOP/src/user/gnuaictl" /dev/gnuai-neuron 'status') || fail "neuron status"
+        echo "$R" | grep -q '"layers"' || fail "neuron status answer: $R"
+        "$TOP/src/user/gnuaictl" /dev/gnuai-neuron '2,2' | grep -q '"ok"' || fail "topology"
+        R=$("$TOP/src/user/gnuaictl" /dev/gnuai-orch '{"command": "status"}') || fail "orch status"
+        echo "$R" | grep -q '"state"' || fail "orch status answer: $R"
+        mkdir -p /gnuai && mount -t gnuai none /gnuai 2>/dev/null
+        if [ -f /gnuai/orchestrate ]; then
+            "$TOP/src/user/gnuaictl" /gnuai/orchestrate '{"command": "status"}' \
+                | grep -q '"state"' || fail "gnuai fs orch"
+            "$TOP/src/user/gnuaictl" /gnuai/llm1 '2,2' | grep -q '"ok"' || fail "gnuai fs llm"
+            umount /gnuai
+        fi
+        say "live module smoke OK"
+        for m in gnuai_fs gnuai_db gnuai_orch gnuai_neuron gnuai_core; do
+            rmmod "$m" 2>/dev/null
+        done
+    else
+        say "SKIP: could not load modules"
+    fi
+else
+    say "SKIP: live smoke needs root + built modules"
 fi
 
 if [ "$FAIL" = 0 ]; then

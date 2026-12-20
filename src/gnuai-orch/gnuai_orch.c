@@ -110,7 +110,7 @@ static ssize_t orch_read(struct file *f, char __user *ubuf, size_t count,
 static ssize_t orch_write(struct file *f, const char __user *ubuf,
 			  size_t count, loff_t *ppos)
 {
-	char line[GNUAI_LINE_MAX];
+	char line[1024]; /* kernel stack limit */
 	char resp[256];
 	size_t len = count;
 
@@ -161,19 +161,31 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 
 static long orch_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	struct gnuai_run_desc d;
+	/* the descriptor carries a 4 KiB input vector: keep it off the
+	 * kernel stack (16 KiB, -Wframe-larger-than=2048) */
+	struct gnuai_run_desc *d;
 	struct gnuai_run *run;
 	char resp[128];
 
-	if (copy_from_user(&d, (void __user *) arg, sizeof(d)))
-		return -EFAULT;
-	if (d.instances == 0 || d.instances > GNUAI_MAX_INSTANCES ||
-	    d.n_input > GNUAI_MAX_IO)
-		return -EINVAL;
-	run = kzalloc(sizeof(*run), GFP_KERNEL);
-	if (!run)
+	d = kvzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
 		return -ENOMEM;
-	run->desc = d;
+	if (copy_from_user(d, (void __user *) arg, sizeof(*d))) {
+		kvfree(d);
+		return -EFAULT;
+	}
+	if (d->instances == 0 || d->instances > GNUAI_MAX_INSTANCES ||
+	    d->n_input > GNUAI_MAX_IO) {
+		kvfree(d);
+		return -EINVAL;
+	}
+	run = kzalloc(sizeof(*run), GFP_KERNEL);
+	if (!run) {
+		kvfree(d);
+		return -ENOMEM;
+	}
+	run->desc = *d;
+	kvfree(d);
 	spin_lock(&gorch->qlock);
 	run->run_id = gorch->next_id++;
 	run->state = GNUAI_RUN_SUBMITTED;

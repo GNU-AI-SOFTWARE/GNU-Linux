@@ -1,0 +1,1 @@
+savedcmd_/home/claire/GNU-AI/GNU-Linux/src/gnuai-neuron/modules.order := {   echo /home/claire/GNU-AI/GNU-Linux/src/gnuai-neuron/gnuai_neuron.o; :; } > /home/claire/GNU-AI/GNU-Linux/src/gnuai-neuron/modules.order

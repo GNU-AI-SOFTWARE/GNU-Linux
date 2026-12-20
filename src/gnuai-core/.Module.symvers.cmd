@@ -1,0 +1,1 @@
+savedcmd_/home/claire/GNU-AI/GNU-Linux/src/gnuai-core/Module.symvers :=  scripts/mod/modpost -M -m       -o /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/Module.symvers -n -T /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/modules.order -i Module.symvers -e 

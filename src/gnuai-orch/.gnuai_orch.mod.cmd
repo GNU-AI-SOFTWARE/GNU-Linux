@@ -1,0 +1,1 @@
+savedcmd_/home/claire/GNU-AI/GNU-Linux/src/gnuai-orch/gnuai_orch.mod := printf '%s\n'   gnuai_orch.o | awk '!x[$$0]++ { print("/home/claire/GNU-AI/GNU-Linux/src/gnuai-orch/"$$0) }' > /home/claire/GNU-AI/GNU-Linux/src/gnuai-orch/gnuai_orch.mod

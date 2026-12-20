@@ -1,0 +1,1 @@
+savedcmd_/home/claire/GNU-AI/GNU-Linux/src/gnuai-core/modules.order := {   echo /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/gnuai_core.o; :; } > /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/modules.order

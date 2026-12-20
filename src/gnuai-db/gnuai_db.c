@@ -30,7 +30,7 @@ static struct gnuai_db_dev *gdb;
 static void gnuai_db_work(struct work_struct *w)
 {
 	struct gnuai_db_dev *d = container_of(w, struct gnuai_db_dev, work);
-	char line[GNUAI_LINE_MAX];
+	char line[1024]; /* kernel stack limit */
 	unsigned int len;
 	char resp[256];
 

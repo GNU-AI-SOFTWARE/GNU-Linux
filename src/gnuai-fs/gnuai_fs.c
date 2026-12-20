@@ -34,6 +34,12 @@ struct gnuai_inode_info {
 	int instance;		/* for NODE_LLM */
 };
 
+/* forward declarations: fill_super needs the ops defined below */
+static const struct super_operations gnuai_sops;
+static const struct inode_operations gnuai_dir_iops;
+static const struct file_operations gnuai_dir_fops;
+static const struct file_operations gnuai_node_fops;
+
 static int gnuai_fill_super(struct super_block *sb, void *data, int silent)
 {
 	struct inode *root;
@@ -45,7 +51,7 @@ static int gnuai_fill_super(struct super_block *sb, void *data, int silent)
 		return -ENOMEM;
 	root->i_ino = GNUAI_ROOT_INO;
 	root->i_mode = S_IFDIR | 0755;
-	root->i_op = &gnuai_file_iops;
+	root->i_op = &gnuai_dir_iops;
 	root->i_fop = &gnuai_dir_fops;
 	sb->s_root = d_make_root(root);
 	if (!sb->s_root)
@@ -64,45 +70,53 @@ static const char *node_dev(enum gnuai_node_kind kind, int instance)
 	}
 }
 
-static ssize_t gnuai_node_read(struct file *f, char __user *ubuf,
-			       size_t count, loff_t *ppos)
+/* vfs_read/vfs_write are not exported to modules, and since 6.12
+ * kernel_read/kernel_write go through ->write_iter only: call the
+ * device fops directly instead.  They take the __user pointer as-is
+ * (they do their own copy_from/to_user), so no bounce buffer. */
+static ssize_t gnuai_node_xfer(struct file *f, void __user *ubuf,
+			       size_t count, loff_t *ppos, bool is_read)
 {
 	struct inode *inode = file_inode(f);
 	enum gnuai_node_kind kind = (enum gnuai_node_kind)
 				     (unsigned long) inode->i_private;
+	char devpath[32];
 	struct file *dev;
 	ssize_t ret;
 
-	dev = filp_open("/dev/" GNUAI_DEV_NEURON, O_RDWR, 0);
-	if (IS_ERR(dev)) {
-		dev = filp_open("/dev/" GNUAI_DEV_ORCH, O_RDWR, 0);
-		if (IS_ERR(dev))
-			return PTR_ERR(dev);
-	}
-	(void) kind;
-	ret = vfs_read(dev, ubuf, count, ppos);
+	if (count == 0)
+		return 0;
+	if (count > GNUAI_LINE_MAX)
+		return -EMSGSIZE;
+	snprintf(devpath, sizeof(devpath), "/dev/%s", node_dev(kind, 0));
+	dev = filp_open(devpath, O_RDWR, 0);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	if (is_read)
+		ret = dev->f_op->read(dev, ubuf, count, ppos);
+	else
+		ret = dev->f_op->write(dev, ubuf, count, ppos);
 	filp_close(dev, NULL);
 	return ret;
+}
+
+static ssize_t gnuai_node_read(struct file *f, char __user *ubuf,
+			       size_t count, loff_t *ppos)
+{
+	return gnuai_node_xfer(f, ubuf, count, ppos, true);
 }
 
 static ssize_t gnuai_node_write(struct file *f, const char __user *ubuf,
 				size_t count, loff_t *ppos)
 {
-	struct file *dev = filp_open("/dev/" GNUAI_DEV_ORCH, O_RDWR, 0);
-	ssize_t ret;
-
-	if (IS_ERR(dev))
-		return PTR_ERR(dev);
-	ret = vfs_write(dev, ubuf, count, ppos);
-	filp_close(dev, NULL);
-	return ret;
+	return gnuai_node_xfer(f, (void __user *) ubuf, count, ppos, false);
 }
 
 static const struct file_operations gnuai_node_fops = {
 	.owner	= THIS_MODULE,
 	.read	= gnuai_node_read,
 	.write	= gnuai_node_write,
-	.llseek	= no_llseek,
+	.llseek	= noop_llseek,
 };
 
 static struct dentry *gnuai_lookup(struct inode *dir, struct dentry *dentry,
@@ -112,7 +126,7 @@ static struct dentry *gnuai_lookup(struct inode *dir, struct dentry *dentry,
 
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	inode->i_ino = dentry->d_name.hash;
+	inode->i_ino = get_next_ino();
 	inode->i_mode = S_IFREG | 0660;
 	inode->i_fop = &gnuai_node_fops;
 	if (strcmp(dentry->d_name.name, "orchestrate") == 0)
@@ -125,7 +139,7 @@ static struct dentry *gnuai_lookup(struct inode *dir, struct dentry *dentry,
 	return NULL;
 }
 
-static const struct inode_operations gnuai_file_iops = {
+static const struct inode_operations gnuai_dir_iops = {
 	.lookup = gnuai_lookup,
 };
 
@@ -133,7 +147,7 @@ static int gnuai_iterate(struct file *f, struct dir_context *ctx)
 {
 	if (!dir_emit_dots(f, ctx))
 		return 0;
-	if (ctx->pos == 2 && dir_emit(ctx, "orchestrate", 10, 3, DT_REG))
+	if (ctx->pos == 2 && dir_emit(ctx, "orchestrate", 11, 3, DT_REG))
 		ctx->pos = 3;
 	if (ctx->pos == 3 && dir_emit(ctx, "db", 2, 4, DT_REG))
 		ctx->pos = 4;
@@ -145,7 +159,7 @@ static int gnuai_iterate(struct file *f, struct dir_context *ctx)
 static const struct file_operations gnuai_dir_fops = {
 	.owner		= THIS_MODULE,
 	.iterate_shared	= gnuai_iterate,
-	.llseek		= no_llseek,
+	.llseek		= noop_llseek,
 };
 
 static const struct super_operations gnuai_sops = {
@@ -153,8 +167,6 @@ static const struct super_operations gnuai_sops = {
 	.drop_inode	= generic_delete_inode,
 };
 
-static const struct inode_operations gnuai_file_iops;
-static const struct file_operations gnuai_dir_fops;
 
 static struct dentry *gnuai_mount(struct file_system_type *fs_type,
 				  int flags, const char *dev_name, void *data)
