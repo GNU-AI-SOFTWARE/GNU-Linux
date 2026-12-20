@@ -5,3 +5,6 @@ src/user/gnuai-*-daemon
 *.mod.c
 Module.symvers
 modules.order
+
+# submodules = dépôts traducteurs Hurd (inférence)
+translators/*/.git

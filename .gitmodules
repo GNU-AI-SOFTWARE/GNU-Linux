@@ -1,0 +1,21 @@
+[submodule "translators/inference-translator"]
+	path = translators/inference-translator
+	url = https://github.com/GNU-AI-SOFTWARE/inference-translator.git
+[submodule "translators/neuron-translator"]
+	path = translators/neuron-translator
+	url = https://github.com/GNU-AI-SOFTWARE/neuron-translator.git
+[submodule "translators/orchestrator-translator"]
+	path = translators/orchestrator-translator
+	url = https://github.com/GNU-AI-SOFTWARE/orchestrator-translator.git
+[submodule "translators/data-base-translator"]
+	path = translators/data-base-translator
+	url = https://github.com/GNU-AI-SOFTWARE/data-base-translator.git
+[submodule "translators/httpfs-translator"]
+	path = translators/httpfs-translator
+	url = https://github.com/GNU-AI-SOFTWARE/httpfs-translator.git
+[submodule "translators/agent-translator"]
+	path = translators/agent-translator
+	url = https://github.com/GNU-AI-SOFTWARE/agent-translator.git
+[submodule "translators/agent-translator-cli"]
+	path = translators/agent-translator-cli
+	url = https://github.com/GNU-AI-SOFTWARE/agent-translator-cli.git
