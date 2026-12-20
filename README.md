@@ -16,19 +16,50 @@ projet [GNU-AI-SOFTWARE](https://github.com/GNU-AI-SOFTWARE).
   `fs/fuse/*`, `include/linux/fuse.h`, `dma-buf.h` (voir
   `../linux-src/ref`)
 
-## Build & test
+## Build & test (hôte Debian 13, noyau 6.12 testé)
+
+Prérequis une fois : `sudo apt-get install -y --no-install-recommends
+linux-headers-$(uname -r) flex bison libelf-dev dwarves postgresql-17
+libpq-dev`.
 
 ```sh
-make            # modules (KDIR=/lib/modules/$(uname -r)/build) + userspace
-make check      # tests espace utilisateur (protocole) + build modules
-sudo insmod src/gnuai-core/gnuai_core.ko
-sudo insmod src/gnuai-neuron/gnuai_neuron.ko
-sudo insmod src/gnuai-orch/gnuai_orch.ko
-sudo insmod src/gnuai-db/gnuai_db.ko
-sudo insmod src/gnuai-fs/gnuai_fs.ko
+git submodule update --init --recursive   # les 7 dépôts traducteurs Hurd
+make            # 5 modules .ko (KDIR=/lib/modules/$(uname -r)/build) + userspace C23
+sudo sh tests/run-tests.sh                # ALL TESTS OK : build + protocole + smoke live
+```
+
+Le smoke live charge les modules, interroge `/dev/gnuai-*`, monte
+`gnuai`, puis décharge. En manuel :
+
+```sh
+for m in gnuai-core/gnuai_core gnuai-neuron/gnuai_neuron gnuai-orch/gnuai_orch \
+         gnuai-db/gnuai_db gnuai-fs/gnuai_fs; do sudo insmod src/$m.ko; done
 sudo mount -t gnuai none /gnuai
 ./src/user/gnuaictl /gnuai/orchestrate '{"command": "status"}'
+./src/user/gnuaictl /gnuai/llm1 '2,2'            # topologie (Q16.16, pas de FPU en kernel)
+./src/user/gnuaictl /gnuai/llm1 'input 1.0,0.5'  # forward pass
+# déchargement propre :
+sudo umount /gnuai
+for m in gnuai_fs gnuai_db gnuai_orch gnuai_neuron gnuai_core; do sudo rmmod $m; done
 ```
+
+Chemin GPU : ioctls `GNUAI_NEURON_LOAD` / `GNUAI_NEURON_FORWARD` sur
+`/dev/gnuai-neuron` — poids en dma-buf (DRM PRIME) ou udmabuf pour les
+tests. Le réseau tourne en virgule fixe Q16.16 (le noyau interdit la
+virgule flottante).
+
+## Tests des 7 traducteurs Hurd sur l'hôte
+
+```sh
+export GNUAI_ROOT=/home/claire/GNU-AI   # requis par les e2e cross-dépôts
+cd $GNUAI_ROOT/<repo> && ./autogen.sh && ./configure && make -j4 && make check
+# Résultats : neuron 6/6, inference 19/19, data-base 7 PASS/0 FAIL,
+#             orchestrator tous PASS, httpfs 12/12
+```
+
+Pièges : nettoyer les processus/clusters fantômes (ports 18097, 5499,
+`/tmp/tmp.*/cluster`) entre deux runs ; ne pas lancer `make check` de
+deux dépôts en même temps.
 
 Licence : GPL-3.0-or-later — © 2026 Claire Marie Coralie Énée
 
