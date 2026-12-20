@@ -1,0 +1,3 @@
+obj-m += gnuai_fs.o
+gnuai_fs-y := gnuai_fs.o
+ccflags-y := -Wall -Wextra -Werror -I$(src)/../include

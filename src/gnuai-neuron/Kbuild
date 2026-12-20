@@ -1,0 +1,3 @@
+obj-m += gnuai_neuron.o
+gnuai_neuron-y := gnuai_neuron.o
+ccflags-y := -Wall -Wextra -Werror -I$(src)/../include

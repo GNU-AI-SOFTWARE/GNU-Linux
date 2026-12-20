@@ -1,0 +1,3 @@
+obj-m += gnuai_orch.o
+gnuai_orch-y := gnuai_orch.o
+ccflags-y := -Wall -Wextra -Werror -I$(src)/../include

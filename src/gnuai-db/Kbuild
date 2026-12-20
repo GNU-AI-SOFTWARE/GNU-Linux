@@ -1,0 +1,3 @@
+obj-m += gnuai_db.o
+gnuai_db-y := gnuai_db.o
+ccflags-y := -Wall -Wextra -Werror -I$(src)/../include
