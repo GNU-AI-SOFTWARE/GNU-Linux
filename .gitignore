@@ -1,0 +1,7 @@
+src/user/gnuaictl
+src/user/gnuai-*-daemon
+*.o
+*.ko
+*.mod.c
+Module.symvers
+modules.order
