@@ -31,3 +31,12 @@ sudo mount -t gnuai none /gnuai
 ```
 
 Licence : GPL-3.0-or-later — © 2026 Claire Marie Coralie Énée
+
+## Accès utilisateurs (hôte Debian testé)
+
+Les devices `/dev/gnuai-*` sont `root:gnuai 0660` (règle udev
+`udev/99-gnuai.rules`). Les utilisateurs `claire`, `marie`, `coralie`
+(groupe `gnuai`) peuvent utiliser `gnuaictl` directement ; un utilisateur
+hors du groupe obtient `Permission denied`. Le filesystem `gnuai` est
+montable en user namespace (`FS_USERNS_MOUNT`) : `unshare -rm` puis
+`mount -t gnuai none ~/mnt-gnuai`.

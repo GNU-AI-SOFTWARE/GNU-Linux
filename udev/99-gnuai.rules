@@ -1,0 +1,2 @@
+# GNU AI kernel translator devices: members of group "gnuai" get rw access
+SUBSYSTEM=="misc", KERNEL=="gnuai-*", GROUP="gnuai", MODE="0660"
