@@ -100,6 +100,10 @@ sudo src/user/gnuaictl /dev/gnuai-neuron 'input 1.0,0.5,0.2,0.0,0.0,0.0,0.0,0.0,
 #    -> {"ok": true, "outputs": 5}
 ```
 
-Résultat constaté sur l'hôte : 553 341 lignes `training_data` ingérées,
-modèle `.nn` v5 (10,20,5, 300 poids) entraîné (mse 0.045 → 0.040),
-chargé dans `gnuai-neuron`, forward OK, `/reply` ancré sur le cache HF.
+Résultat constaté sur l'hôte (noyau 6.12.122) : **662 384 lignes**
+`training_data` ingérées en bulk (COPY, 910 Mo, 8 sources HF, dédoublonnage
+sha256), **283 464 paires** vectorisées, deux modèles `.nn` v5 (10,20,5,
+300 poids) entraînés — 100k paires × 2 époques (mse 0.0224 → 0.0214,
+`/tmp/gnuai-hf-full.nn`) et les 283 464 paires complètes × 1 époque
+(mse 0.065, `/tmp/gnuai-hf-all.nn`) — chargés dans `gnuai-neuron`
+(`load` → `loaded: 1`, forward → `outputs: 5`), `/reply` ancré sur le cache HF.
