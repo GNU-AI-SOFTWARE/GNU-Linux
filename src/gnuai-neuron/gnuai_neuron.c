@@ -98,8 +98,7 @@ static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
 		src = d->act;
 		src_n = nout;
 	}
-	if (*n_out < src_n)
-		*n_out = src_n;
+	*n_out = src_n;
 	memcpy(out, src, (size_t) src_n * sizeof(s32));
 }
 
@@ -141,6 +140,127 @@ static int gnuai_parse_q16(const char **pp, s32 *out)
 	}
 	*out = (s32) (neg ? -v : v);
 	*pp = p;
+	return 0;
+}
+
+/* .nn v5 header (see neuron-translator include/neuron.h): magic u32,
+ * version u16, then a 32-byte topology block, counts/offsets, then
+ * float32 state[tn], weights[tw], biases[tb]. */
+#define NN_MAGIC	0x4E455552u	/* 'NEUR' */
+#define NN_V5		5u
+
+/* float32 bits -> Q16.16 without the FPU: sign/exponent/mantissa. */
+static s32 f32_to_q16(u32 bits)
+{
+	s64 sign = (bits >> 31) ? -1 : 1;
+	int exp = (int) ((bits >> 23) & 0xff) - 127;
+	u32 mant = bits & 0x7fffffu;
+	s64 v;
+
+	if (exp == 128)	/* inf/nan: saturate */
+		return (s32) (sign * 0x7fffffff);
+	if (exp < -24)
+		return 0;
+	v = (s64) (mant | 0x800000u);	/* 1.x in 23-bit fixed */
+	if (exp >= 0)
+		v <<= exp;
+	else
+		v >>= -exp;
+	/* v is 1.x * 2^exp in 23-bit scale: shift to Q16.16 */
+	v = sign * (v >> 7);
+	if (v > 0x7fffffff)
+		v = 0x7fffffff;
+	if (v < -(s64) 0x80000000)
+		v = -(s64) 0x80000000;
+	return (s32) v;
+}
+
+/* Load a .nn file (v5) from the filesystem, process context only. */
+static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
+{
+	struct file *f;
+	u8 *buf;
+	size_t cap = 64u << 20, len = 0;
+	loff_t pos = 0;
+	u32 magic, ver;
+	u8 lc;
+	int sizes[8], tn = 0, tw = 0, i;
+	size_t woff;
+	s32 *w;
+	ssize_t r;
+
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return -ENOENT;
+	buf = kvmalloc(cap, GFP_KERNEL);
+	if (!buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	for (;;) {
+		r = kernel_read(f, buf + len, cap - len, &pos);
+		if (r < 0) {
+			kvfree(buf);
+			filp_close(f, NULL);
+			return (int) r;
+		}
+		if (r == 0)
+			break;
+		len += (size_t) r;
+	}
+	filp_close(f, NULL);
+
+	if (len < 6 + 32 + 24 + 64) {
+		kvfree(buf);
+		return -EINVAL;
+	}
+	magic = *(u32 *) buf;
+	ver = *(u16 *) (buf + 4);
+	if (magic != NN_MAGIC || ver < NN_V5) {
+		kvfree(buf);
+		return -EINVAL;
+	}
+	lc = buf[6];
+	if (lc < 2 || lc > 8) {
+		kvfree(buf);
+		return -EINVAL;
+	}
+	for (i = 0; i < lc; i++) {
+		sizes[i] = *(u16 *) (buf + 8 + 2 * i);
+		tn += sizes[i];
+		if (i > 0)
+			tw += sizes[i] * sizes[i - 1];
+	}
+	/* header: 6 + 32 topo + 24 counts + lc*8 lo + (lc-1)*8 wo + lc*8 bo
+	 * then float32 state[tn]; weights follow. */
+	woff = 6 + 32 + 24 + (size_t) lc * 8 + (size_t) (lc - 1) * 8
+	     + (size_t) lc * 8 + (size_t) tn * 4;
+	if (woff + (size_t) tw * 4 > len) {
+		kvfree(buf);
+		return -EINVAL;
+	}
+	w = kvmalloc((size_t) tw * sizeof(s32), GFP_KERNEL);
+	if (!w) {
+		kvfree(buf);
+		return -ENOMEM;
+	}
+	for (i = 0; i < tw; i++)
+		w[i] = f32_to_q16(*(u32 *) (buf + woff + (size_t) i * 4));
+	kvfree(buf);
+
+	kvfree(d->weights);
+	kvfree(d->act);
+	d->weights = w;
+	d->weights_len = (size_t) tw * sizeof(s32);
+	for (i = 0; i < lc; i++)
+		d->layers[i] = sizes[i];
+	d->n_layers = lc;
+	d->act = kvzalloc((size_t) sizes[lc - 1] * sizeof(s32), GFP_KERNEL);
+	if (!d->act) {
+		kvfree(d->weights);
+		d->weights = NULL;
+		return -ENOMEM;
+	}
 	return 0;
 }
 
@@ -235,6 +355,11 @@ static void gnuai_neuron_work(struct work_struct *w)
 		kvfree(d->act);
 		d->act = NULL;
 		snprintf(resp, sizeof(resp), "{\"ok\": true}");
+	} else if (strncmp(line, "load ", 5) == 0) {
+		int r = gnuai_load_nn(d, line + 5);
+		snprintf(resp, sizeof(resp),
+			 r == 0 ? "{\"ok\": true, \"loaded\": true}"
+				: "{\"error\": \"load failed\", \"rc\": %d}", r);
 	} else if (gnuai_parse_topo(d, line, len) > 0) {
 		kvfree(d->act);
 		d->act = kvzalloc((size_t) d->layers[d->n_layers - 1] *

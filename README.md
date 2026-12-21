@@ -71,3 +71,35 @@ Les devices `/dev/gnuai-*` sont `root:gnuai 0660` (règle udev
 hors du groupe obtient `Permission denied`. Le filesystem `gnuai` est
 montable en user namespace (`FS_USERNS_MOUNT`) : `unshare -rm` puis
 `mount -t gnuai none ~/mnt-gnuai`.
+
+## Lancer l'inférence sur l'hôte (équivalent de launch_inference.py)
+
+```sh
+# la pile "noeuds" en file pairs + cluster PG jetable, puis le client :
+sh /home/claire/GNU-AI/inference-translator/hurd-vm/launch_inference_host.sh --batch - <<'CMDS'
+/status
+/reply Donne trois conseils pour rester en bonne santé
+/quit
+CMDS
+# interactif : sans --batch ; avec INFERENCE_TRAINING=<cache.ndjson> pour /reply
+```
+
+## Entraîner GNU AI sur l'hôte avec les données HuggingFace
+
+```sh
+# 1. ingérer hf-data/ (849 Mo : ndjson/jsonl/json/parquet) dans /db :
+#    cluster PG jetable + db-translator, une ligne training_data par record
+#    (checksum sha256, dédoublonnage automatique)
+# 2. entraîner (le cache vectorisé vient des mêmes données HF) :
+cd /home/claire/GNU-AI/inference-translator
+python3 scripts/train-from-db.py --cache /home/claire/GNU-AI/hf-data/training-cache.ndjson \
+    --topology 10,20,5 --epochs 3 --max-records 3000 --out /tmp/gnuai-hf-model.nn --check
+# 3. charger le modèle dans le neurone (module noyau, commande texte) :
+sudo src/user/gnuaictl /dev/gnuai-neuron 'load /tmp/gnuai-hf-model.nn'
+sudo src/user/gnuaictl /dev/gnuai-neuron 'input 1.0,0.5,0.2,0.0,0.0,0.0,0.0,0.0,0.0,0.0'
+#    -> {"ok": true, "outputs": 5}
+```
+
+Résultat constaté sur l'hôte : 553 341 lignes `training_data` ingérées,
+modèle `.nn` v5 (10,20,5, 300 poids) entraîné (mse 0.045 → 0.040),
+chargé dans `gnuai-neuron`, forward OK, `/reply` ancré sur le cache HF.
