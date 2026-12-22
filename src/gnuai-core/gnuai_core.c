@@ -123,10 +123,17 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	if (count == 0)
 		return 0;
 
-	/* Wait until at least one full line is queued. */
-	ret = wait_event_interruptible(ch->wq, kfifo_len(&ch->out) > 0);
-	if (ret)
-		return ret;
+	/* EOF once the pending response has been fully consumed (*ppos > 0),
+	 * otherwise wait for at least one line.  Without this, a user-space
+	 * read loop (read until 0, like the Hurd node protocol) would block
+	 * forever on the empty fifo. */
+	if (kfifo_len(&ch->out) == 0) {
+		if (*ppos > 0)
+			return 0;
+		ret = wait_event_interruptible(ch->wq, kfifo_len(&ch->out) > 0);
+		if (ret)
+			return ret;
+	}
 
 	avail = kfifo_len(&ch->out);
 	n = min(count, avail);
@@ -143,6 +150,7 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 		return -EFAULT;
 	}
 	kfree(tmp);
+	*ppos += n;
 	return n;
 }
 EXPORT_SYMBOL_GPL(gnuai_ch_read);

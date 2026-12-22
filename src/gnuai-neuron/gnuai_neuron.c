@@ -306,7 +306,7 @@ static void gnuai_neuron_work(struct work_struct *w)
 	/* kernel stacks are 16 KiB: never put GNUAI_LINE_MAX on stack */
 	char line[1024];
 	unsigned int len;
-	char resp[256];
+	static char resp[2048];
 
 	mutex_lock(&d->ch.lock);
 	len = kfifo_out(&d->ch.in, line, sizeof(line) - 1);
@@ -319,10 +319,11 @@ static void gnuai_neuron_work(struct work_struct *w)
 
 	if (strcmp(line, "status") == 0) {
 		snprintf(resp, sizeof(resp),
-			 "{\"layers\": %d, \"neurons\": %d, \"loaded\": %d}",
+			 "{\"layers\": %d, \"neurons\": %d, \"loaded\": %d, \"input\": %d}",
 			 d->n_layers,
 			 d->n_layers > 0 ? d->layers[d->n_layers - 1] : 0,
-			 d->weights != NULL);
+			 d->weights != NULL,
+			 d->n_layers > 0 ? d->layers[0] : 0);
 	} else if (strncmp(line, "input ", 6) == 0) {
 		/* parse "input v0,v1,..." (Q16.16 decimals) and run the
 		 * forward pass */
@@ -344,8 +345,17 @@ static void gnuai_neuron_work(struct work_struct *w)
 		if (d->weights && d->act && n_in > 0 &&
 		    n_in == d->layers[0]) {
 			gnuai_forward(d, in, n_in, out, &n_out);
-			snprintf(resp, sizeof(resp),
-				 "{\"ok\": true, \"outputs\": %d}", n_out);
+			/* JSON line + "Output:" section (same format as the Hurd
+			 * neuron-translator status) so user-space parsers work. */
+			int off = snprintf(resp, sizeof(resp),
+				 "{\"ok\": true, \"outputs\": %d}\nOutput:", n_out);
+			for (int i = 0; i < n_out && off < (int)sizeof(resp) - 32; i++) {
+				s32 v = out[i];
+				s32 ip = v / 65536, fp = v % 65536;
+				if (fp < 0) { fp = -fp; ip -= 1; }
+				off += snprintf(resp + off, sizeof(resp) - off,
+					 "  [%d]: %d.%05d\n", i, ip, fp);
+			}
 		} else {
 			snprintf(resp, sizeof(resp),
 				 "{\"error\": \"no model or bad input\"}");
