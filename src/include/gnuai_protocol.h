@@ -37,6 +37,14 @@
 #define GNUAI_MAX_NODES		32
 #define GNUAI_MAX_MODELS	64
 
+/* Sécurité (agents kernel-team / offensive-team) :
+ * - plafond de poids d'un modèle chargé (anti-DoS CPU forward pass) ;
+ * - plafond de taille de fichier .nn lue (anti-flood mémoire kvmalloc) ;
+ * - limite de débit d'écriture par canal (token bucket, anti-flood CPU). */
+#define GNUAI_MAX_WEIGHTS	(1u << 20)	/* 1M poids max */
+#define GNUAI_NN_FILE_MAX	(8u << 20)	/* 8 MiB max par fichier .nn */
+#define GNUAI_WRITE_RPS		1000u		/* écritures max / seconde / canal */
+
 /* Run states, mirroring the /orchestrate JSON answers. */
 enum gnuai_run_state {
 	GNUAI_RUN_IDLE = 0,

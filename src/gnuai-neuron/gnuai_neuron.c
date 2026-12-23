@@ -115,6 +115,8 @@ static int gnuai_parse_q16(const char **pp, s32 *out)
 		p++;
 	}
 	while (*p >= '0' && *p <= '9') {
+		if (digits >= 18)	/* anti-overflow s64 */
+			return -EINVAL;
 		v = v * 10 + (*p - '0');
 		p++;
 		digits++;
@@ -122,6 +124,8 @@ static int gnuai_parse_q16(const char **pp, s32 *out)
 	if (*p == '.') {
 		p++;
 		while (*p >= '0' && *p <= '9') {
+			if (digits >= 18)
+				return -EINVAL;
 			v = v * 10 + (*p - '0');
 			p++;
 			frac++;
@@ -185,6 +189,7 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	u32 magic, ver;
 	u8 lc;
 	int sizes[8], tn = 0, tw = 0, i;
+	s64 tn64 = 0, tw64 = 0;
 	size_t woff;
 	s32 *w;
 	ssize_t r;
@@ -192,6 +197,13 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	f = filp_open(path, O_RDONLY, 0);
 	if (IS_ERR(f))
 		return -ENOENT;
+	/* anti-flood mémoire : refuse les fichiers > GNUAI_NN_FILE_MAX
+	 * avant toute allocation (sinon chaque 'load' alloue 64 MiB). */
+	if (i_size_read(file_inode(f)) > GNUAI_NN_FILE_MAX) {
+		filp_close(f, NULL);
+		return -EFBIG;
+	}
+	cap = min_t(size_t, cap, GNUAI_NN_FILE_MAX);
 	buf = kvmalloc(cap, GFP_KERNEL);
 	if (!buf) {
 		filp_close(f, NULL);
@@ -225,12 +237,24 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 		kvfree(buf);
 		return -EINVAL;
 	}
+	/* Accumulation en 64 bits avec plafond par couche (anti-overflow
+	 * entier sur tn/tw, anti-DoS CPU sur le forward pass). */
 	for (i = 0; i < lc; i++) {
 		sizes[i] = *(u16 *) (buf + 8 + 2 * i);
-		tn += sizes[i];
+		if (sizes[i] == 0 || sizes[i] > GNUAI_MAX_NEURONS) {
+			kvfree(buf);
+			return -EINVAL;
+		}
+		tn64 += sizes[i];
 		if (i > 0)
-			tw += sizes[i] * sizes[i - 1];
+			tw64 += (s64) sizes[i] * sizes[i - 1];
 	}
+	if (tn64 > GNUAI_MAX_NEURONS * 8 || tw64 > GNUAI_MAX_WEIGHTS) {
+		kvfree(buf);
+		return -EFBIG;
+	}
+	tn = (int) tn64;
+	tw = (int) tw64;
 	/* header: 6 + 32 topo + 24 counts + lc*8 lo + (lc-1)*8 wo + lc*8 bo
 	 * then float32 state[tn]; weights follow. */
 	woff = 6 + 32 + 24 + (size_t) lc * 8 + (size_t) (lc - 1) * 8

@@ -8,3 +8,4 @@ modules.order
 
 # submodules = dépôts traducteurs Hurd (inférence)
 translators/*/.git
+*.cmd
