@@ -178,51 +178,98 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 
 static long orch_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
-	/* the descriptor carries a 4 KiB input vector: keep it off the
-	 * kernel stack (16 KiB, -Wframe-larger-than=2048) */
-	struct gnuai_run_desc *d;
-	struct gnuai_run *run;
-	char resp[128];
+	/* SECURITY: validate the _IOC encoding (type/nr/dir/size) per
+	 * command BEFORE any copy_from_user, then dispatch on the
+	 * command — every ioctl must not be treated as SUBMIT. */
+	if (_IOC_TYPE(cmd) != GNUAI_ORCH_MAGIC)
+		return -ENOTTY;
 
-	/* CPU anti-flood: same token bucket as the line channels */
-	if (!gnuai_channel_ratelimit(&gorch->ch))
-		return -EBUSY;
-	d = kvzalloc(sizeof(*d), GFP_KERNEL);
-	if (!d)
-		return -ENOMEM;
-	if (copy_from_user(d, (void __user *) arg, sizeof(*d))) {
+	switch (_IOC_NR(cmd)) {
+	case _IOC_NR(GNUAI_ORCH_SUBMIT): {
+		/* the descriptor carries a 4 KiB input vector: keep it off
+		 * the kernel stack (16 KiB, -Wframe-larger-than=2048) */
+		struct gnuai_run_desc *d;
+		struct gnuai_run *run;
+		char resp[128];
+
+		if (_IOC_DIR(cmd) != _IOC_DIR(GNUAI_ORCH_SUBMIT) ||
+		    _IOC_SIZE(cmd) != sizeof(struct gnuai_run_desc))
+			return -EINVAL;
+		/* CPU anti-flood: same token bucket as the line channels */
+		if (!gnuai_channel_ratelimit(&gorch->ch))
+			return -EBUSY;
+		d = kvzalloc(sizeof(*d), GFP_KERNEL);
+		if (!d)
+			return -ENOMEM;
+		if (copy_from_user(d, (void __user *) arg, sizeof(*d))) {
+			kvfree(d);
+			return -EFAULT;
+		}
+		if (d->instances == 0 || d->instances > GNUAI_MAX_INSTANCES ||
+		    d->n_input > GNUAI_MAX_IO) {
+			kvfree(d);
+			return -EINVAL;
+		}
+		run = kzalloc(sizeof(*run), GFP_KERNEL);
+		if (!run) {
+			kvfree(d);
+			return -ENOMEM;
+		}
+		run->desc = *d;
 		kvfree(d);
-		return -EFAULT;
-	}
-	if (d->instances == 0 || d->instances > GNUAI_MAX_INSTANCES ||
-	    d->n_input > GNUAI_MAX_IO) {
-		kvfree(d);
-		return -EINVAL;
-	}
-	run = kzalloc(sizeof(*run), GFP_KERNEL);
-	if (!run) {
-		kvfree(d);
-		return -ENOMEM;
-	}
-	run->desc = *d;
-	kvfree(d);
-	spin_lock(&gorch->qlock);
-	/* memory anti-flood: cap the queue depth, refuse with -EBUSY */
-	if (gorch->qlen >= GNUAI_ORCH_QUEUE_MAX) {
+		spin_lock(&gorch->qlock);
+		/* memory anti-flood: cap the queue depth, refuse -EBUSY */
+		if (gorch->qlen >= GNUAI_ORCH_QUEUE_MAX) {
+			spin_unlock(&gorch->qlock);
+			kfree(run);
+			return -EBUSY;
+		}
+		run->run_id = gorch->next_id++;
+		run->state = GNUAI_RUN_SUBMITTED;
+		list_add_tail(&run->list, &gorch->queue);
+		gorch->qlen++;
 		spin_unlock(&gorch->qlock);
-		kfree(run);
-		return -EBUSY;
+		snprintf(resp, sizeof(resp),
+			 "{\"run_id\": %llu, \"state\": \"submitted\"}",
+			 run->run_id);
+		gnuai_channel_push_out(&gorch->ch, resp, strlen(resp));
+		queue_work(system_wq, &gorch->work);
+		return (long) run->run_id;
 	}
-	run->run_id = gorch->next_id++;
-	run->state = GNUAI_RUN_SUBMITTED;
-	list_add_tail(&run->list, &gorch->queue);
-	gorch->qlen++;
-	spin_unlock(&gorch->qlock);
-	snprintf(resp, sizeof(resp), "{\"run_id\": %llu, \"state\": \"submitted\"}",
-		 run->run_id);
-	gnuai_channel_push_out(&gorch->ch, resp, strlen(resp));
-	queue_work(system_wq, &gorch->work);
-	return (long) run->run_id;
+	case _IOC_NR(GNUAI_ORCH_CANCEL): {
+		__u64 run_id;
+		struct gnuai_run *run, *tmp;
+		int found = 0;
+
+		if (_IOC_DIR(cmd) != _IOC_DIR(GNUAI_ORCH_CANCEL) ||
+		    _IOC_SIZE(cmd) != sizeof(__u64))
+			return -EINVAL;
+		if (copy_from_user(&run_id, (void __user *) arg,
+				   sizeof(run_id)))
+			return -EFAULT;
+		spin_lock(&gorch->qlock);
+		list_for_each_entry_safe(run, tmp, &gorch->queue, list) {
+			if (run->run_id == run_id) {
+				list_del(&run->list);
+				gorch->qlen--;
+				found = 1;
+				break;
+			}
+		}
+		spin_unlock(&gorch->qlock);
+		if (!found)
+			return -ENOENT;
+		kfree(run);
+		return 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static __poll_t orch_poll(struct file *f, poll_table *wait)
+{
+	return gnuai_ch_poll(f, wait, &gorch->ch);
 }
 
 static const struct file_operations orch_fops = {
@@ -230,6 +277,7 @@ static const struct file_operations orch_fops = {
 	.read		= orch_read,
 	.write		= orch_write,
 	.unlocked_ioctl	= orch_ioctl,
+	.poll		= orch_poll,
 };
 
 static int __init gnuai_orch_init(void)

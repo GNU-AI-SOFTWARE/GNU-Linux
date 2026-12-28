@@ -71,7 +71,8 @@ struct gnuai_dma_xfer {
 #define GNUAI_NEURON_MAGIC	'G'
 #define GNUAI_NEURON_LOAD	_IOW(GNUAI_NEURON_MAGIC, 1, struct gnuai_dma_xfer)
 #define GNUAI_NEURON_FORWARD	_IOWR(GNUAI_NEURON_MAGIC, 2, struct gnuai_dma_xfer)
-#define GNUAI_NEURON_SET_TOPO	_IOW(GNUAI_NEURON_MAGIC, 3, __u32)	/* packed layers */
+/* NB: GNUAI_NEURON_SET_TOPO (nr 3) was dead code and has been removed;
+ * the ioctl handler rejects any unknown nr with -ENOTTY. */
 
 /* ioctl of /dev/gnuai-orch: submit a run descriptor as a fixed struct */
 struct gnuai_run_desc {

@@ -179,7 +179,8 @@ static struct file_system_type gnuai_fs_type = {
 	.name		= GNUAI_FS_NAME,
 	.mount		= gnuai_mount,
 	.kill_sb	= kill_anon_super,
-	.fs_flags	= FS_USERNS_MOUNT,
+	/* no FS_USERNS_MOUNT: an unprivileged userns must not be able to
+	 * mount this fs and reach the /dev/gnuai-* backends */
 };
 
 static int __init gnuai_fs_init(void)

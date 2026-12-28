@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/overflow.h>
+#include <linux/poll.h>
 #include <linux/uaccess.h>
 
 #include "gnuai_core.h"
@@ -132,6 +133,9 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	if (kfifo_len(&ch->out) == 0) {
 		if (*ppos > 0)
 			return 0;
+		/* O_NONBLOCK must not sleep: report -EAGAIN instead */
+		if (f->f_flags & O_NONBLOCK)
+			return -EAGAIN;
 		ret = wait_event_interruptible(ch->wq, kfifo_len(&ch->out) > 0);
 		if (ret)
 			return ret;
@@ -160,29 +164,36 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	{
 		unsigned long not_copied = copy_to_user(ubuf, tmp, n);
 
-		if (not_copied) {
-			size_t delivered = n - not_copied;
-
-			/* push the undelivered tail back so the response is
-			 * not lost, and report a short count */
-			if (delivered < n) {
-				mutex_lock(&ch->lock);
-				kfifo_in(&ch->out, tmp + delivered,
-					 n - delivered);
-				mutex_unlock(&ch->lock);
-			}
-			kfree(tmp);
-			if (delivered == 0)
-				return -EFAULT;
-			*ppos += delivered;
-			return delivered;
-		}
+		kfree(tmp);
+		if (not_copied)
+			/* SECURITY/correctness: a kfifo can only requeue at
+			 * the TAIL, so pushing the undelivered bytes back
+			 * would reorder them behind later responses.  Drop
+			 * them and fail the read instead. */
+			return -EFAULT;
 	}
-	kfree(tmp);
 	*ppos += n;
 	return n;
 }
 EXPORT_SYMBOL_GPL(gnuai_ch_read);
+
+__poll_t gnuai_ch_poll(struct file *f, poll_table *wait,
+		      struct gnuai_channel *ch)
+{
+	__poll_t mask = 0;
+
+	if (!ch)
+		return EPOLLERR;
+	poll_wait(f, &ch->wq, wait);
+	mutex_lock(&ch->lock);
+	if (kfifo_len(&ch->out) > 0)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	if (kfifo_avail(&ch->in) > 0)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	mutex_unlock(&ch->lock);
+	return mask;
+}
+EXPORT_SYMBOL_GPL(gnuai_ch_poll);
 
 
 /* Simple token bucket: GNUAI_WRITE_RPS requests per sliding second.
@@ -210,6 +221,50 @@ int gnuai_channel_ratelimit(struct gnuai_channel *ch)
 	return 1;
 }
 EXPORT_SYMBOL_GPL(gnuai_channel_ratelimit);
+
+/* Pop exactly one line from the input fifo.  The producers append one
+ * '\n' per command (see gnuai_channel_push_in) and never embed a
+ * newline inside a command, so the fifo is a sequence of complete
+ * lines: peek until the first '\n' and consume only through it.  A
+ * plain kfifo_out() of cap-1 bytes would span several lines and
+ * desync the request/response pairing. */
+int gnuai_channel_pop_line(struct gnuai_channel *ch, char *buf,
+			  unsigned int cap)
+{
+	unsigned int avail, n, i, got;
+
+	if (!ch || !buf || cap < 2)
+		return -EINVAL;
+	mutex_lock(&ch->lock);
+	avail = kfifo_len(&ch->in);
+	if (avail == 0) {
+		mutex_unlock(&ch->lock);
+		return 0;
+	}
+	n = min(avail, cap - 1);
+	got = kfifo_out_peek(&ch->in, buf, n);
+	if (got != n) {
+		mutex_unlock(&ch->lock);
+		return -EIO;
+	}
+	for (i = 0; i < n; i++)
+		if (buf[i] == '\n')
+			break;
+	if (i < n)
+		n = i + 1;	/* consume through the newline only; if the
+				 * line is longer than cap-1 (cannot happen:
+				 * the write path caps lines) we take a
+				 * bounded truncated chunk */
+	got = kfifo_out(&ch->in, buf, n);
+	mutex_unlock(&ch->lock);
+	if (got != n)
+		return -EIO;
+	if (n > 0 && buf[n - 1] == '\n')
+		n--;
+	buf[n] = '\0';
+	return (int) n;
+}
+EXPORT_SYMBOL_GPL(gnuai_channel_pop_line);
 
 ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 		       loff_t *ppos, struct gnuai_channel *ch)

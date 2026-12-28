@@ -203,7 +203,10 @@ static s32 f32_to_q16(u32 bits)
 /* SECURITY: 'load <path>' opens the file with kernel credentials, so an
  * unprivileged user could read arbitrary files (e.g. /etc/shadow) through
  * it.  Restrict the path to whitelisted model directories unless the
- * caller has CAP_SYS_ADMIN. */
+ * caller has CAP_SYS_ADMIN.
+ * NB: must be called in PROCESS context (the write path), where
+ * capable() reflects the real caller — in a workqueue worker the creds
+ * are root's and capable(CAP_SYS_ADMIN) is always true. */
 static bool gnuai_load_path_allowed(const char *path)
 {
 	static const char * const whitelist[] = {
@@ -339,10 +342,14 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	return 0;
 }
 
-/* Parse "10,20,5" into layers[]. Returns layer count or -errno. */
+/* Parse "10,20,5" into layers[]. Returns layer count or -errno.
+ * SECURITY: parse into a temporary array and commit to d->layers /
+ * d->n_layers ONLY on full success — a half-parsed topology left in
+ * the live state makes the forward pass write act[] out of bounds. */
 static int gnuai_parse_topo(struct gnuai_neuron_dev *d, const char *s,
 			    size_t len)
 {
+	int tmp[GNUAI_MAX_LAYERS];
 	int n = 0;
 	const char *p = s, *end = s + len;
 
@@ -361,7 +368,7 @@ static int gnuai_parse_topo(struct gnuai_neuron_dev *d, const char *s,
 		}
 		if (!digits || v <= 0)
 			return -EINVAL;
-		d->layers[n++] = (int) v;
+		tmp[n++] = (int) v;
 		if (p < end && *p == ',')
 			p++;
 		else if (p < end)
@@ -369,6 +376,8 @@ static int gnuai_parse_topo(struct gnuai_neuron_dev *d, const char *s,
 	}
 	if (n < 2)
 		return -EINVAL;
+	/* full success: commit */
+	memcpy(d->layers, tmp, (size_t) n * sizeof(tmp[0]));
 	d->n_layers = n;
 	return n;
 }
@@ -380,17 +389,14 @@ static void gnuai_neuron_work(struct work_struct *w)
 						  work);
 	/* kernel stacks are 16 KiB: never put GNUAI_LINE_MAX on stack */
 	char line[1024];
-	unsigned int len;
+	int len;
 	static char resp[2048];
 
-	mutex_lock(&d->ch.lock);
-	len = kfifo_out(&d->ch.in, line, sizeof(line) - 1);
-	mutex_unlock(&d->ch.lock);
-	if (len == 0)
+	/* line-oriented: pop exactly ONE command line (bounded), never a
+	 * 1023-byte chunk that could span several lines */
+	len = gnuai_channel_pop_line(&d->ch, line, sizeof(line));
+	if (len <= 0)
 		return;
-	line[len] = '\0';
-	if (line[len - 1] == '\n')
-		line[--len] = '\0';
 
 	/* serialize against concurrent ioctls touching the same state */
 	mutex_lock(&d->state_lock);
@@ -446,10 +452,10 @@ static void gnuai_neuron_work(struct work_struct *w)
 	} else if (strncmp(line, "load ", 5) == 0) {
 		int r;
 
-		if (!gnuai_load_path_allowed(line + 5))
-			r = -EACCES;
-		else
-			r = gnuai_load_nn(d, line + 5);
+		/* the path allowlist was already enforced in the write path
+		 * (process context); capable() here would be dead code
+		 * (workqueue creds are root's) */
+		r = gnuai_load_nn(d, line + 5);
 		snprintf(resp, sizeof(resp),
 			 r == 0 ? "{\"ok\": true, \"loaded\": true}"
 				: "{\"error\": \"load failed\", \"rc\": %d}", r);
@@ -486,11 +492,32 @@ static ssize_t neuron_write(struct file *f, const char __user *ubuf,
 	 * error instead of leaving a partial line desyncing the fifo. */
 	if (count > 1022)
 		return -EMSGSIZE;
+	/* SECURITY: the 'load <path>' allowlist must be enforced HERE, in
+	 * the write path (process context, real caller credentials): in
+	 * the workqueue worker capable(CAP_SYS_ADMIN) always evaluates
+	 * true (root creds), which made the restriction dead code. */
+	if (count > 0) {
+		char tmp[1023];
+
+		if (copy_from_user(tmp, ubuf, count))
+			return -EFAULT;
+		tmp[count] = '\0';
+		if (tmp[count - 1] == '\n')
+			tmp[count - 1] = '\0';
+		if (strncmp(tmp, "load ", 5) == 0 &&
+		    !gnuai_load_path_allowed(tmp + 5))
+			return -EACCES;
+	}
 	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdev->ch);
 
 	if (ret > 0)
 		queue_work(system_wq, &gdev->work);
 	return ret;
+}
+
+static __poll_t neuron_poll(struct file *f, poll_table *wait)
+{
+	return gnuai_ch_poll(f, wait, &gdev->ch);
 }
 
 /* Import a dma-buf (GPU or udmabuf) and map it (6.12 API: the mapping
@@ -564,6 +591,26 @@ static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	size_t len = 0;
 	int ret;
 
+	/* SECURITY: validate the _IOC encoding (type/nr/dir/size) per
+	 * command BEFORE any copy_from_user: an unknown or malformed
+	 * cmd must never reach the dma-buf import path. */
+	if (_IOC_TYPE(cmd) != GNUAI_NEURON_MAGIC)
+		return -ENOTTY;
+	switch (_IOC_NR(cmd)) {
+	case _IOC_NR(GNUAI_NEURON_LOAD):
+		if (_IOC_DIR(cmd) != _IOC_WRITE ||
+		    _IOC_SIZE(cmd) != sizeof(struct gnuai_dma_xfer))
+			return -EINVAL;
+		break;
+	case _IOC_NR(GNUAI_NEURON_FORWARD):
+		if (_IOC_DIR(cmd) != (_IOC_READ | _IOC_WRITE) ||
+		    _IOC_SIZE(cmd) != sizeof(struct gnuai_dma_xfer))
+			return -EINVAL;
+		break;
+	default:
+		return -ENOTTY;	/* unknown nr (e.g. removed SET_TOPO) */
+	}
+
 	if (copy_from_user(&x, (void __user *) arg, sizeof(x)))
 		return -EFAULT;
 
@@ -619,6 +666,7 @@ static const struct file_operations neuron_fops = {
 	.read		= neuron_read,
 	.write		= neuron_write,
 	.unlocked_ioctl	= neuron_ioctl,
+	.poll		= neuron_poll,
 };
 
 static int __init gnuai_neuron_init(void)

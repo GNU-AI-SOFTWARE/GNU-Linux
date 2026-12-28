@@ -31,15 +31,14 @@ static void gnuai_db_work(struct work_struct *w)
 {
 	struct gnuai_db_dev *d = container_of(w, struct gnuai_db_dev, work);
 	char line[1024]; /* kernel stack limit */
-	unsigned int len;
+	int len;
 	char resp[256];
 
-	mutex_lock(&d->ch.lock);
-	len = kfifo_out(&d->ch.in, line, sizeof(line) - 1);
-	mutex_unlock(&d->ch.lock);
-	if (len == 0)
+	/* line-oriented: pop exactly ONE command line (bounded), never a
+	 * 1023-byte chunk that could span several lines */
+	len = gnuai_channel_pop_line(&d->ch, line, sizeof(line));
+	if (len <= 0)
 		return;
-	line[len] = '\0';
 
 	if (strstr(line, "\"insert\"") || strstr(line, "\"table\"")) {
 		atomic64_inc(&d->writes);
@@ -79,10 +78,16 @@ static ssize_t db_write(struct file *f, const char __user *ubuf,
 	return ret;
 }
 
+static __poll_t db_poll(struct file *f, poll_table *wait)
+{
+	return gnuai_ch_poll(f, wait, &gdb->ch);
+}
+
 static const struct file_operations db_fops = {
 	.owner	= THIS_MODULE,
 	.read	= db_read,
 	.write	= db_write,
+	.poll	= db_poll,
 };
 
 static int __init gnuai_db_init(void)

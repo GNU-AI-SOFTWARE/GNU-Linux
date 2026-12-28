@@ -16,6 +16,7 @@
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/miscdevice.h>
+#include <linux/poll.h>
 #include <linux/uaccess.h>
 
 struct gnuai_channel {
@@ -44,10 +45,22 @@ int gnuai_channel_push_out(struct gnuai_channel *ch, const char *buf,
 /* Token bucket anti-flood: 1 if the write is allowed, 0 otherwise. */
 int gnuai_channel_ratelimit(struct gnuai_channel *ch);
 
+/* Pop exactly ONE command line (up to and including its '\n') from
+ * ch->in into buf (cap bytes).  Returns the line length without the
+ * trailing newline, 0 if the fifo is empty, -errno on bad args.
+ * Never returns a chunk spanning several lines. */
+int gnuai_channel_pop_line(struct gnuai_channel *ch, char *buf,
+			   unsigned int cap);
+
 /* file_operations helpers shared by all /dev/gnuai-* nodes. */
 ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 		      loff_t *ppos, struct gnuai_channel *ch);
 ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 		       loff_t *ppos, struct gnuai_channel *ch);
+
+/* file_operations .poll helper: EPOLLIN when a response is pending,
+ * EPOLLOUT while the input fifo has room. */
+__poll_t gnuai_ch_poll(struct file *f, poll_table *wait,
+		       struct gnuai_channel *ch);
 
 #endif /* _GNUAI_CORE_H */

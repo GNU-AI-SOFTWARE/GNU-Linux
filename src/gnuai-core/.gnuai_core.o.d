@@ -536,6 +536,11 @@ gnuai_core.o: /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/gnuai_core.c \
  /usr/src/linux-headers-6.12.122+deb13-common/arch/x86/include/asm/module.h \
  /usr/src/linux-headers-6.12.122+deb13-common/include/asm-generic/module.h \
  /usr/src/linux-headers-6.12.122+deb13-common/arch/x86/include/asm/orc_types.h \
+ /usr/src/linux-headers-6.12.122+deb13-common/include/linux/poll.h \
+ /usr/src/linux-headers-6.12.122+deb13-common/include/uapi/linux/poll.h \
+ arch/x86/include/generated/uapi/asm/poll.h \
+ /usr/src/linux-headers-6.12.122+deb13-common/include/uapi/asm-generic/poll.h \
+ /usr/src/linux-headers-6.12.122+deb13-common/include/uapi/linux/eventpoll.h \
  /home/claire/GNU-AI/GNU-Linux/src/gnuai-core/gnuai_core.h \
  /usr/src/linux-headers-6.12.122+deb13-common/include/linux/kfifo.h \
  /usr/src/linux-headers-6.12.122+deb13-common/include/linux/miscdevice.h \
