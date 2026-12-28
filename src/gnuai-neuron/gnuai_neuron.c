@@ -22,6 +22,7 @@
 #include <linux/kernel.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
+#include <linux/cred.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
@@ -197,6 +198,26 @@ static s32 f32_to_q16(u32 bits)
 	if (v < -(s64) 0x80000000)
 		v = -(s64) 0x80000000;
 	return (s32) v;
+}
+
+/* SECURITY: 'load <path>' opens the file with kernel credentials, so an
+ * unprivileged user could read arbitrary files (e.g. /etc/shadow) through
+ * it.  Restrict the path to whitelisted model directories unless the
+ * caller has CAP_SYS_ADMIN. */
+static bool gnuai_load_path_allowed(const char *path)
+{
+	static const char * const whitelist[] = {
+		"/root/models/",
+		"/lib/gnuai/",
+	};
+	unsigned int i;
+
+	if (capable(CAP_SYS_ADMIN))
+		return true;
+	for (i = 0; i < ARRAY_SIZE(whitelist); i++)
+		if (strncmp(path, whitelist[i], strlen(whitelist[i])) == 0)
+			return true;
+	return false;
 }
 
 /* Load a .nn file (v5) from the filesystem, process context only. */
@@ -423,7 +444,12 @@ static void gnuai_neuron_work(struct work_struct *w)
 		d->act = NULL;
 		snprintf(resp, sizeof(resp), "{\"ok\": true}");
 	} else if (strncmp(line, "load ", 5) == 0) {
-		int r = gnuai_load_nn(d, line + 5);
+		int r;
+
+		if (!gnuai_load_path_allowed(line + 5))
+			r = -EACCES;
+		else
+			r = gnuai_load_nn(d, line + 5);
 		snprintf(resp, sizeof(resp),
 			 r == 0 ? "{\"ok\": true, \"loaded\": true}"
 				: "{\"error\": \"load failed\", \"rc\": %d}", r);
@@ -453,7 +479,14 @@ static ssize_t neuron_read(struct file *f, char __user *ubuf, size_t count,
 static ssize_t neuron_write(struct file *f, const char __user *ubuf,
 			    size_t count, loff_t *ppos)
 {
-	ssize_t ret = gnuai_ch_write(f, ubuf, count, ppos, &gdev->ch);
+	ssize_t ret;
+
+	/* SECURITY: the worker drains at most sizeof(line)-1 = 1023 bytes
+	 * per command (line + '\n'); reject longer lines with a clean
+	 * error instead of leaving a partial line desyncing the fifo. */
+	if (count > 1022)
+		return -EMSGSIZE;
+	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdev->ch);
 
 	if (ret > 0)
 		queue_work(system_wq, &gdev->work);

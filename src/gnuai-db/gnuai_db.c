@@ -65,7 +65,14 @@ static ssize_t db_read(struct file *f, char __user *ubuf, size_t count,
 static ssize_t db_write(struct file *f, const char __user *ubuf,
 			size_t count, loff_t *ppos)
 {
-	ssize_t ret = gnuai_ch_write(f, ubuf, count, ppos, &gdb->ch);
+	ssize_t ret;
+
+	/* SECURITY: the worker drains at most sizeof(line)-1 = 1023 bytes
+	 * per command (line + '\n'); reject longer lines with a clean
+	 * error instead of leaving a partial line desyncing the fifo. */
+	if (count > 1022)
+		return -EMSGSIZE;
+	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdb->ch);
 
 	if (ret > 0)
 		queue_work(system_wq, &gdb->work);

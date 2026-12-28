@@ -157,10 +157,26 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 		return -EIO;
 	}
 	mutex_unlock(&ch->lock);
-	if (copy_to_user(ubuf, tmp, n)) {
-		/* data lost from the fifo but not delivered: report short */
-		kfree(tmp);
-		return -EFAULT;
+	{
+		unsigned long not_copied = copy_to_user(ubuf, tmp, n);
+
+		if (not_copied) {
+			size_t delivered = n - not_copied;
+
+			/* push the undelivered tail back so the response is
+			 * not lost, and report a short count */
+			if (delivered < n) {
+				mutex_lock(&ch->lock);
+				kfifo_in(&ch->out, tmp + delivered,
+					 n - delivered);
+				mutex_unlock(&ch->lock);
+			}
+			kfree(tmp);
+			if (delivered == 0)
+				return -EFAULT;
+			*ppos += delivered;
+			return delivered;
+		}
 	}
 	kfree(tmp);
 	*ppos += n;

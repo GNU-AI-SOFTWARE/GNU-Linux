@@ -44,6 +44,7 @@
 #define GNUAI_MAX_WEIGHTS	(1u << 20)	/* 1M poids max */
 #define GNUAI_NN_FILE_MAX	(8u << 20)	/* 8 MiB max par fichier .nn */
 #define GNUAI_WRITE_RPS		1000u		/* max writes / second / channel */
+#define GNUAI_ORCH_QUEUE_MAX	1024u		/* max queued runs in /dev/gnuai-orch */
 
 /* Run states, mirroring the /orchestrate JSON answers. */
 enum gnuai_run_state {
