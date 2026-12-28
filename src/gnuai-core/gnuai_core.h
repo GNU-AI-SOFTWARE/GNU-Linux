@@ -24,7 +24,7 @@ struct gnuai_channel {
 	wait_queue_head_t wq;		/* out became non-empty */
 	struct mutex	lock;		/* serializes producers */
 	char		name[32];
-	/* anti-flood CPU : token bucket (GNUAI_WRITE_RPS / s) */
+	/* CPU anti-flood: token bucket (GNUAI_WRITE_RPS / s) */
 	u64		rl_window_start;
 	unsigned int	rl_tokens;
 };
@@ -41,7 +41,7 @@ int gnuai_channel_push_in(struct gnuai_channel *ch, const char *buf,
 int gnuai_channel_push_out(struct gnuai_channel *ch, const char *buf,
 			   size_t len);
 
-/* Token bucket anti-flood : 1 si l'écriture est autorisée, 0 sinon. */
+/* Token bucket anti-flood: 1 if the write is allowed, 0 otherwise. */
 int gnuai_channel_ratelimit(struct gnuai_channel *ch);
 
 /* file_operations helpers shared by all /dev/gnuai-* nodes. */

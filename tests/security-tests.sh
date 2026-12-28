@@ -2,30 +2,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # SPDX-FileCopyrightText: 2026 Claire Marie Coralie Énée <claire@gnu-ai.org>
 #
-# security-tests.sh — tests unitaires de sécurité/robustesse des modules
-# noyau GNU/Linux (/dev/gnuai-*).
+# security-tests.sh — unit tests for the security/robustness of the
+# GNU/Linux kernel modules (/dev/gnuai-*).
 #
-# Chaque scénario est adossé à un agent du dépôt GNU-AI-SOFTWARE
-# (.opencode/agents/{kernel-team,offensive-team,verification-team}) :
-# l'agent .md est chargé et son nom affiché avec le résultat du test.
+# Each scenario is backed by an agent from the GNU-AI-SOFTWARE repo
+# (.opencode/agents/{kernel-team,offensive-team,verification-team}):
+# the agent .md is loaded and its name shown with the test result.
 #
 # Usage: sudo sh tests/security-tests.sh
-# Prérequis: modules gnuai_* chargés (lsmod | grep gnuai), /dev/gnuai-* en 0666.
+# Prerequisites: gnuai_* modules loaded (lsmod | grep gnuai), /dev/gnuai-* in 0666.
 
 set -u
 AGENTS_DIR=${AGENTS_DIR:-/home/claire/GNU-AI/GNU-AI-SOFTWARE/.opencode/agents}
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "PASS [$1] $2"; }
 bad()  { FAIL=$((FAIL+1)); echo "FAIL [$1] $2"; }
-agent() { # $1 = sous-dossier, $2 = nom de fichier agent
+agent() { # $1 = subdirectory, $2 = agent file name
     f="$AGENTS_DIR/$1/$2"
     [ -f "$f" ] && echo "$(basename "$f")" || echo "$2"
 }
 
 DEV=/dev/gnuai-neuron
-# drain: vide la fifo de sortie (réponses en retard) avant une sonde
+# drain: empty the output fifo (late responses) before a probe
 drain() { timeout 1 cat "$DEV" >/dev/null 2>&1; sleep 0.2; }
-# ask: drain + écrit la commande + lit la réponse
+# ask: drain + write the command + read the response
 ask() { drain; printf '%s\n' "$1" > "$DEV" 2>/dev/null; sleep 0.3; timeout 2 head -8 "$DEV" 2>/dev/null; }
 [ -c "$DEV" ] || { echo "SKIP: $DEV absent (modules non chargés)"; exit 77; }
 chmod 666 /dev/gnuai-* 2>/dev/null

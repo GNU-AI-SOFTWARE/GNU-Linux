@@ -197,8 +197,8 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	f = filp_open(path, O_RDONLY, 0);
 	if (IS_ERR(f))
 		return -ENOENT;
-	/* anti-flood mémoire : refuse les fichiers > GNUAI_NN_FILE_MAX
-	 * avant toute allocation (sinon chaque 'load' alloue 64 MiB). */
+	/* memory anti-flood: reject files > GNUAI_NN_FILE_MAX
+	 * before any allocation (otherwise each 'load' allocates 64 MiB). */
 	if (i_size_read(file_inode(f)) > GNUAI_NN_FILE_MAX) {
 		filp_close(f, NULL);
 		return -EFBIG;
@@ -237,8 +237,8 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 		kvfree(buf);
 		return -EINVAL;
 	}
-	/* Accumulation en 64 bits avec plafond par couche (anti-overflow
-	 * entier sur tn/tw, anti-DoS CPU sur le forward pass). */
+	/* 64-bit accumulation with a per-layer cap (anti-overflow
+	 * on tn/tw integers, CPU anti-DoS on the forward pass). */
 	for (i = 0; i < lc; i++) {
 		sizes[i] = *(u16 *) (buf + 8 + 2 * i);
 		if (sizes[i] == 0 || sizes[i] > GNUAI_MAX_NEURONS) {

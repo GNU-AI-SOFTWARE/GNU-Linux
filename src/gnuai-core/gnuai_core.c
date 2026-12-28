@@ -158,8 +158,8 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 EXPORT_SYMBOL_GPL(gnuai_ch_read);
 
 
-/* Token bucket simple : GNUAI_WRITE_RPS requêtes par seconde glissante.
- * Protège le workqueue contre un flood d'écritures user-space. */
+/* Simple token bucket: GNUAI_WRITE_RPS requests per sliding second.
+ * Protects the workqueue against a flood of user-space writes. */
 int gnuai_channel_ratelimit(struct gnuai_channel *ch)
 {
 	u64 now = ktime_get_seconds();
@@ -196,7 +196,7 @@ ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 		return 0;
 	if (count > GNUAI_LINE_MAX)
 		return -EMSGSIZE;
-	/* Anti-flood CPU : token bucket, GNUAI_WRITE_RPS écritures/s max. */
+	/* CPU anti-flood: token bucket, GNUAI_WRITE_RPS writes/s max. */
 	if (!gnuai_channel_ratelimit(ch))
 		return -EBUSY;
 

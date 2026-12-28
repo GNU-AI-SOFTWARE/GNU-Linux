@@ -1,10 +1,10 @@
-# GNU AI sur Linux — Guide complet
+# GNU AI on Linux — Complete guide
 
 SPDX-License-Identifier: GPL-3.0-or-later
 
-Ce document décrit comment builder, charger et utiliser les modules kernel
-GNU AI sur Linux (hôte `gnu-ai`, kernel 6.12), charger un modèle `.nn`
-dans le neurone, et interroger le système.
+This document describes how to build, load and use the GNU AI kernel
+modules on Linux (host `gnu-ai`, kernel 6.12), load a `.nn` model
+into the neuron, and query the system.
 
 ## Architecture
 
@@ -20,53 +20,53 @@ dans le neurone, et interroger le système.
 └─────────────────────────────────────────────────────────┘
 ┌─────────────────────────────────────────────────────────┐
 │  Kernel modules                                          │
-│  gnuai_core.ko   — channels, bus commun                 │
-│  gnuai_neuron.ko — /dev/gnuai-neuron (réseau .nn v5)    │
-│  gnuai_db.ko     — /dev/gnuai-db (pont PostgreSQL)      │
-│  gnuai_orch.ko   — /dev/gnuai-orch (flotte de neurones) │
-│  gnuai_fs.ko     — filesystem gnuai (mount /gnuai)      │
+│  gnuai_core.ko   — channels, common bus                 │
+│  gnuai_neuron.ko — /dev/gnuai-neuron (.nn v5 network)    │
+│  gnuai_db.ko     — /dev/gnuai-db (PostgreSQL bridge)    │
+│  gnuai_orch.ko   — /dev/gnuai-orch (neuron fleet)       │
+│  gnuai_fs.ko     — gnuai filesystem (mount /gnuai)      │
 └─────────────────────────────────────────────────────────┘
 ```
 
-## 1. Builder les modules
+## 1. Build the modules
 
 ```sh
 cd ~/GNU-AI/GNU-Linux/src/gnuai-core && make
 cd ../gnuai-neuron && make KBUILD_EXTRA_SYMBOLS=../gnuai-core/Module.symvers
 cd ../gnuai-db     && make KBUILD_EXTRA_SYMBOLS=../gnuai-core/Module.symvers
-# gnuai-orch et gnuai-fs : idem
+# gnuai-orch and gnuai-fs: same
 ```
 
-Prérequis : `linux-headers-$(uname -r)` installé.
+Prerequisite: `linux-headers-$(uname -r)` installed.
 
-## 2. Charger les modules (root)
+## 2. Load the modules (root)
 
 ```sh
 sudo insmod src/gnuai-core/gnuai_core.ko
 sudo insmod src/gnuai-neuron/gnuai_neuron.ko
-# → crée /dev/gnuai-neuron (crw-rw---- root:gnuai)
+# → creates /dev/gnuai-neuron (crw-rw---- root:gnuai)
 ```
 
-Vérifier :
+Check:
 
 ```sh
 lsmod | grep gnuai
 ls -la /dev/gnuai-*
 ```
 
-## 3. Charger un modèle .nn dans le neurone
+## 3. Load a .nn model into the neuron
 
 ```sh
-# Le modèle (v5, topologie 10,20,5) :
+# The model (v5, topology 10,20,5):
 echo "load /home/claire/GNU-AI/model-hf-v2.nn" | sudo tee /dev/gnuai-neuron
 # → {"ok": true, "loaded": true}
 
-# Vérifier :
+# Check:
 echo "status" | sudo tee /dev/gnuai-neuron > /dev/null && cat /dev/gnuai-neuron
 # → {"layers": 3, "neurons": 5, "loaded": 1, "input": 10}
 ```
 
-## 4. Inférence (écrire un vecteur, lire la sortie)
+## 4. Inference (write a vector, read the output)
 
 ```sh
 echo "input 0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5" | sudo tee /dev/gnuai-neuron > /dev/null
@@ -79,17 +79,17 @@ cat /dev/gnuai-neuron
 #            [4]: 0.02184
 ```
 
-Autres commandes sur `/dev/gnuai-neuron` :
+Other commands on `/dev/gnuai-neuron`:
 
-| Commande | Effet |
+| Command | Effect |
 |---|---|
-| `status` | état JSON (layers, neurons, loaded, input) |
-| `load <path>` | charge un .nn v5 |
-| `reset` | réinitialise les poids |
-| `10,20,5` | définit la topologie (avant load si pas de modèle) |
-| `input v0,...,v9` | propage un vecteur d'entrée, retourne les sorties |
+| `status` | JSON state (layers, neurons, loaded, input) |
+| `load <path>` | loads a .nn v5 |
+| `reset` | resets the weights |
+| `10,20,5` | sets the topology (before load if no model) |
+| `input v0,...,v9` | propagates an input vector, returns the outputs |
 
-## 5. CLI gnuaictl
+## 5. gnuaictl CLI
 
 ```sh
 gnuaictl /dev/gnuai-neuron 'status'
@@ -97,15 +97,15 @@ gnuaictl /dev/gnuai-neuron 'load /home/claire/GNU-AI/model-hf-v2.nn'
 gnuaictl /dev/gnuai-orch '{"command":"status"}'
 ```
 
-## 6. Modèles disponibles
+## 6. Available models
 
-| Fichier | Données | MSE |
+| File | Data | MSE |
 |---|---|---|
-| `model-hf-v2.nn` | 64 552 paires HF (QA EN/FR + code + 24k conversationnelles) | ~0.025 |
-| `model-hf-conv.nn` | 30k paires (focus conversation) | 0.0257 |
-| `model-hf-all.nn` | 39k paires (premier modèle) | 0.0297 |
+| `model-hf-v2.nn` | 64 552 HF pairs (EN/FR QA + code + 24k conversational) | ~0.025 |
+| `model-hf-conv.nn` | 30k pairs (conversation focus) | 0.0257 |
+| `model-hf-all.nn` | 39k pairs (first model) | 0.0297 |
 
-Réentraîner :
+Retrain:
 
 ```sh
 python3 GNU-AI-SOFTWARE/scripts/make-training-cache.py hf-data/all.ndjson hf-data/training-cache.ndjson
@@ -114,14 +114,14 @@ python3 inference-translator/scripts/train-from-db.py \
   --epochs 40 --max-records 64000 --out model-hf-v2.nn
 ```
 
-## 7. Décharger
+## 7. Unload
 
 ```sh
 sudo rmmod gnuai_neuron gnuai_core
 ```
 
-## Dépannage
+## Troubleshooting
 
-- `Unknown symbol in module` → builder `gnuai-core` d'abord, puis `KBUILD_EXTRA_SYMBOLS=../gnuai-core/Module.symvers`
-- `File exists` sur insmod → module déjà chargé (`lsmod | grep gnuai`)
-- Modèle non chargé → vérifier le chemin absolu dans `load <path>`
+- `Unknown symbol in module` → build `gnuai-core` first, then `KBUILD_EXTRA_SYMBOLS=../gnuai-core/Module.symvers`
+- `File exists` on insmod → module already loaded (`lsmod | grep gnuai`)
+- Model not loaded → check the absolute path in `load <path>`
