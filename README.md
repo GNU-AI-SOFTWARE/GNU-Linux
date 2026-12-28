@@ -107,3 +107,15 @@ deduplication), **283 464 pairs** vectorized, two `.nn` v5 models (10,20,5,
 `/tmp/gnuai-hf-full.nn`) and all 283 464 pairs × 1 epoch
 (mse 0.065, `/tmp/gnuai-hf-all.nn`) — loaded into `gnuai-neuron`
 (`load` → `loaded: 1`, forward → `outputs: 5`), `/reply` anchored on the HF cache.
+
+## Repository layout
+
+```
+├── src/        translator / module source (C)
+├── tests/      test suite + security tests (run: make check)
+├── docs/       guides and specs
+├── scripts/    helper scripts (install, deploy, ingest, VM)
+├── models/     trained model snapshots (where present)
+├── autogen.sh / configure.ac / Makefile.am   autotools build
+└── README.md SPEC.md PLAN.md CHANGELOG.md    project docs
+```

@@ -116,6 +116,10 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 
 	if (len > GNUAI_LINE_MAX)
 		return -EMSGSIZE;
+	/* SECURITY: line[] is a 1024-byte stack buffer — never copy more
+	 * than it can hold (count may be up to GNUAI_LINE_MAX). */
+	if (len >= sizeof(line))
+		return -EMSGSIZE;
 	if (copy_from_user(line, ubuf, len))
 		return -EFAULT;
 	line[len] = '\0';

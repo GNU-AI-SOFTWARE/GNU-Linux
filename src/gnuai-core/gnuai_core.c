@@ -66,8 +66,8 @@ int gnuai_channel_push_in(struct gnuai_channel *ch, const char *buf,
 
 	if (!ch || !buf || len == 0 || len > GNUAI_LINE_MAX)
 		return -EINVAL;
-	/* a command is one line: reject embedded NUL/newline past len */
-	if (memchr(buf, '\n', len) && len > 1)
+	/* a command is one line: reject any embedded newline */
+	if (memchr(buf, '\n', len))
 		return -EINVAL;
 
 	unsigned int done;
@@ -137,15 +137,26 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 			return ret;
 	}
 
+	/* SECURITY: serialize with push_out/other readers: kfifo is not
+	 * safe against concurrent consumers */
+	mutex_lock(&ch->lock);
 	avail = kfifo_len(&ch->out);
-	n = min(count, avail);
+	n = min_t(size_t, count, avail);
+	if (n == 0) {
+		mutex_unlock(&ch->lock);
+		return 0;
+	}
 	tmp = kmalloc(n, GFP_KERNEL);
-	if (!tmp)
+	if (!tmp) {
+		mutex_unlock(&ch->lock);
 		return -ENOMEM;
+	}
 	if (kfifo_out(&ch->out, tmp, n) != n) {
 		kfree(tmp);
+		mutex_unlock(&ch->lock);
 		return -EIO;
 	}
+	mutex_unlock(&ch->lock);
 	if (copy_to_user(ubuf, tmp, n)) {
 		/* data lost from the fifo but not delivered: report short */
 		kfree(tmp);
