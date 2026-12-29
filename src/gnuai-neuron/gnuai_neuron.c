@@ -39,18 +39,16 @@
 #define GNUAI_MAX_NEURONS	4096
 
 struct gnuai_neuron_dev {
-	struct gnuai_channel ch;
-	struct miscdevice misc;
+	struct gnuai_chdev cdev;	/* MUST stay first (shared fops) */
 	/* network state */
 	int		layers[GNUAI_MAX_LAYERS];
 	int		n_layers;
 	s32	       *weights;	/* dense, row-major per layer, Q16.16 */
-	s32	       *state;	/* per-neuron hidden state, Q16.16 */
-	s32	       *act;	/* activations, Q16.16 */
+	s32	       *act;	/* activations ping-pong buffer A, Q16.16 */
+	s32	       *act2;	/* activations ping-pong buffer B, Q16.16 */
 	size_t		weights_len;
-	size_t		state_len;
 	struct mutex	state_lock;	/* serializes work vs ioctl on
-					 * weights/act/layers/dma state */
+					 * weights/act/act2/layers/dma state */
 	struct work_struct work;	/* command dispatcher */
 	/* dma-buf currently imported (GPU weights/activations) */
 	struct dma_buf		*dbuf;
@@ -91,7 +89,7 @@ static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
 	size_t need = 0;
 
 	*n_out = 0;
-	if (d->n_layers < 2 || !d->weights || !d->act)
+	if (d->n_layers < 2 || !d->weights || !d->act || !d->act2)
 		return;
 	for (li = 1; li < d->n_layers; li++) {
 		/* 64-bit accumulation: nin*nout <= 4096*4096 cannot overflow */
@@ -102,16 +100,20 @@ static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
 
 	for (li = 1; li < d->n_layers; li++) {
 		int nin = d->layers[li - 1], nout = d->layers[li];
+		/* ping-pong between act and act2: reading src while writing
+		 * the SAME act[] (old code) aliases the buffers and corrupts
+		 * every layer from the second on */
+		s32 *dst = (li & 1) ? d->act : d->act2;
 		int j, k;
 
 		for (j = 0; j < nout; j++) {
 			s64 s = 0;
 			for (k = 0; k < nin; k++)
 				s += (s64) wptr[j * nin + k] * src[k];
-			d->act[j] = sigmoid_q16((s32) (s >> 16));
+			dst[j] = sigmoid_q16((s32) (s >> 16));
 		}
 		wptr += (size_t) nin * nout;	/* flat row-major layout */
-		src = d->act;
+		src = dst;
 		src_n = nout;
 	}
 	if (src_n > out_cap)
@@ -121,12 +123,15 @@ static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
 }
 
 /* Parse one Q16.16 decimal ("-1.25") at *pp, advancing *pp past it.
+ * The integer and fraction parts are parsed SEPARATELY and scaled to
+ * Q16.16 independently (the old code folded the fraction digits into the
+ * integer accumulator, so "1.0" scaled to garbage).
  * Returns 0 on success, -EINVAL on malformed input. */
 static int gnuai_parse_q16(const char **pp, s32 *out)
 {
 	const char *p = *pp;
-	s64 v = 0;
-	int neg = 0, digits = 0, frac = 0;
+	s64 ip = 0, fp = 0, v, scale = 1;
+	int neg = 0, digits = 0, frac = 0, i;
 
 	if (*p == '-') {
 		neg = 1;
@@ -135,34 +140,35 @@ static int gnuai_parse_q16(const char **pp, s32 *out)
 	while (*p >= '0' && *p <= '9') {
 		if (digits >= 18)	/* anti-overflow s64 */
 			return -EINVAL;
-		v = v * 10 + (*p - '0');
+		ip = ip * 10 + (*p - '0');
 		p++;
 		digits++;
 	}
 	if (*p == '.') {
 		p++;
 		while (*p >= '0' && *p <= '9') {
-			if (digits >= 18)
+			if (digits >= 40)
 				return -EINVAL;
-			v = v * 10 + (*p - '0');
+			if (frac < 14) {	/* keep fp*ONE within s64 */
+				fp = fp * 10 + (*p - '0');
+				frac++;
+			}
+			/* digits beyond 14 decimals are truncated (Q16.16
+			 * cannot represent them anyway) */
 			p++;
-			frac++;
 			digits++;
 		}
 	}
 	if (!digits || (*p && *p != ',' && *p != ' '))
 		return -EINVAL;
 	/* SECURITY: refuse values whose Q16.16 scaling would overflow s64 */
-	while (frac < 16) {	/* scale up to Q16.16 */
-		if (v > (s64) (S64_MAX / 10))
-			return -EINVAL;
-		v *= 10;
-		frac++;
-	}
-	while (frac > 16) {
-		v /= 10;
-		frac--;
-	}
+	if (ip > (s64) (S64_MAX / GNUAI_ONE))
+		return -EINVAL;
+	for (i = 0; i < frac; i++)
+		scale *= 10;
+	v = ip * GNUAI_ONE + (fp * GNUAI_ONE) / scale;
+	if (v > (s64) S32_MAX || v < (s64) S32_MIN)
+		return -EINVAL;
 	*out = (s32) (neg ? -v : v);
 	*pp = p;
 	return 0;
@@ -214,13 +220,41 @@ static bool gnuai_load_path_allowed(const char *path)
 		"/lib/gnuai/",
 	};
 	unsigned int i;
+	const char *p = path;
 
 	if (capable(CAP_SYS_ADMIN))
 		return true;
+	/* a bare prefix match is bypassable with "/lib/gnuai/../../etc/shadow":
+	 * reject ANY ".." path component before the prefix check */
+	while (*p) {
+		const char *e = strchrnul(p, '/');
+
+		if ((size_t) (e - p) == 2 && p[0] == '.' && p[1] == '.')
+			return false;
+		p = *e ? e + 1 : e;
+	}
 	for (i = 0; i < ARRAY_SIZE(whitelist); i++)
 		if (strncmp(path, whitelist[i], strlen(whitelist[i])) == 0)
 			return true;
 	return false;
+}
+
+/* (Re)allocate the two ping-pong activation buffers, sized for the
+ * largest layer: every layer of the forward pass writes into them. */
+static int neuron_alloc_act(struct gnuai_neuron_dev *d, int maxn)
+{
+	kvfree(d->act);
+	kvfree(d->act2);
+	d->act = kvzalloc((size_t) maxn * sizeof(s32), GFP_KERNEL);
+	d->act2 = kvzalloc((size_t) maxn * sizeof(s32), GFP_KERNEL);
+	if (!d->act || !d->act2) {
+		kvfree(d->act);
+		kvfree(d->act2);
+		d->act = NULL;
+		d->act2 = NULL;
+		return -ENOMEM;
+	}
+	return 0;
 }
 
 /* Load a .nn file (v5) from the filesystem, process context only. */
@@ -318,26 +352,25 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	kvfree(buf);
 
 	kvfree(d->weights);
-	kvfree(d->act);
 	d->weights = w;
 	d->weights_len = (size_t) tw * sizeof(s32);
 	for (i = 0; i < lc; i++)
 		d->layers[i] = sizes[i];
 	d->n_layers = lc;
-	/* SECURITY: act[] is reused for EVERY layer in the forward pass,
-	 * so it must be sized for the largest layer, not the last one. */
+	/* SECURITY: act[]/act2[] are reused for EVERY layer in the forward
+	 * pass, so they must be sized for the largest layer, not the last. */
 	{
 		int maxn = 0;
 
 		for (i = 0; i < lc; i++)
 			if (sizes[i] > maxn)
 				maxn = sizes[i];
-		d->act = kvzalloc((size_t) maxn * sizeof(s32), GFP_KERNEL);
-	}
-	if (!d->act) {
-		kvfree(d->weights);
-		d->weights = NULL;
-		return -ENOMEM;
+		if (neuron_alloc_act(d, maxn)) {
+			kvfree(d->weights);
+			d->weights = NULL;
+			d->weights_len = 0;
+			return -ENOMEM;
+		}
 	}
 	return 0;
 }
@@ -394,7 +427,7 @@ static void gnuai_neuron_work(struct work_struct *w)
 
 	/* line-oriented: pop exactly ONE command line (bounded), never a
 	 * 1023-byte chunk that could span several lines */
-	len = gnuai_channel_pop_line(&d->ch, line, sizeof(line));
+	len = gnuai_channel_pop_line(&d->cdev.ch, line, sizeof(line));
 	if (len <= 0)
 		return;
 
@@ -426,8 +459,8 @@ static void gnuai_neuron_work(struct work_struct *w)
 			if (*p == ',')
 				p++;
 		}
-		if (d->weights && d->act && n_in > 0 && d->n_layers > 0 &&
-		    n_in == d->layers[0]) {
+		if (d->weights && d->act && d->act2 && n_in > 0 &&
+		    d->n_layers > 0 && n_in == d->layers[0]) {
 			gnuai_forward(d, in, n_in, out, 32, &n_out);
 			/* JSON line + "Output:" section (same format as the Hurd
 			 * neuron-translator status) so user-space parsers work. */
@@ -435,8 +468,12 @@ static void gnuai_neuron_work(struct work_struct *w)
 				 "{\"ok\": true, \"outputs\": %d}\nOutput:", n_out);
 			for (int i = 0; i < n_out && off < (int)sizeof(resp) - 32; i++) {
 				s32 v = out[i];
-				s32 ip = v / 65536, fp = v % 65536;
-				if (fp < 0) { fp = -fp; ip -= 1; }
+				/* Q16.16 -> decimal: ip = v>>16,
+				 * fp = (v & 0xffff)*100000/65536 (64-bit:
+				 * 65535*100000 overflows u32) */
+				s32 ip = v >> 16;
+				s32 fp = (s32) (((s64) (v & 0xffff) * 100000) / 65536);
+
 				off += snprintf(resp + off, sizeof(resp) - off,
 					 "  [%d]: %d.%05d\n", i, ip, fp);
 			}
@@ -447,7 +484,9 @@ static void gnuai_neuron_work(struct work_struct *w)
 	} else if (strcmp(line, "reset") == 0) {
 		d->n_layers = 0;
 		kvfree(d->act);
+		kvfree(d->act2);
 		d->act = NULL;
+		d->act2 = NULL;
 		snprintf(resp, sizeof(resp), "{\"ok\": true}");
 	} else if (strncmp(line, "load ", 5) == 0) {
 		int r;
@@ -462,29 +501,27 @@ static void gnuai_neuron_work(struct work_struct *w)
 	} else if (gnuai_parse_topo(d, line, len) > 0) {
 		int maxn = 0, i;
 
-		kvfree(d->act);
-		/* SECURITY: every layer writes into act[], size for the max */
+		/* SECURITY: every layer writes into act[]/act2[], size for the max */
 		for (i = 0; i < d->n_layers; i++)
 			if (d->layers[i] > maxn)
 				maxn = d->layers[i];
-		d->act = kvzalloc((size_t) maxn * sizeof(s32), GFP_KERNEL);
-		snprintf(resp, sizeof(resp), "{\"ok\": true}");
+		if (neuron_alloc_act(d, maxn))
+			snprintf(resp, sizeof(resp), "{\"error\": \"oom\"}");
+		else
+			snprintf(resp, sizeof(resp), "{\"ok\": true}");
 	} else {
 		snprintf(resp, sizeof(resp), "{\"invalid\": \"command\"}");
 	}
+	/* resp[] is a static buffer: push it while STILL holding state_lock,
+	 * so two queued workers can never format it concurrently */
+	gnuai_channel_push_out(&d->cdev.ch, resp, strlen(resp));
 	mutex_unlock(&d->state_lock);
-	gnuai_channel_push_out(&d->ch, resp, strlen(resp));
-}
-
-static ssize_t neuron_read(struct file *f, char __user *ubuf, size_t count,
-			   loff_t *ppos)
-{
-	return gnuai_ch_read(f, ubuf, count, ppos, &gdev->ch);
 }
 
 static ssize_t neuron_write(struct file *f, const char __user *ubuf,
 			    size_t count, loff_t *ppos)
 {
+	char line[1023];	/* count <= 1022: fits with the NUL */
 	ssize_t ret;
 
 	/* SECURITY: the worker drains at most sizeof(line)-1 = 1023 bytes
@@ -492,32 +529,37 @@ static ssize_t neuron_write(struct file *f, const char __user *ubuf,
 	 * error instead of leaving a partial line desyncing the fifo. */
 	if (count > 1022)
 		return -EMSGSIZE;
+	if (count == 0)
+		return 0;
+	/* copy the line ONCE here and hand the kernel buffer to the channel:
+	 * a second copy_from_user inside the write helper would race with
+	 * the allowlist check below (TOCTOU on user memory) */
+	if (copy_from_user(line, ubuf, count))
+		return -EFAULT;
+	line[count] = '\0';
 	/* SECURITY: the 'load <path>' allowlist must be enforced HERE, in
 	 * the write path (process context, real caller credentials): in
 	 * the workqueue worker capable(CAP_SYS_ADMIN) always evaluates
 	 * true (root creds), which made the restriction dead code. */
-	if (count > 0) {
-		char tmp[1023];
+	{
+		bool nl = count > 0 && line[count - 1] == '\n';
 
-		if (copy_from_user(tmp, ubuf, count))
-			return -EFAULT;
-		tmp[count] = '\0';
-		if (tmp[count - 1] == '\n')
-			tmp[count - 1] = '\0';
-		if (strncmp(tmp, "load ", 5) == 0 &&
-		    !gnuai_load_path_allowed(tmp + 5))
+		if (nl)
+			line[count - 1] = '\0';	/* for the string checks */
+		if (strncmp(line, "load ", 5) == 0 &&
+		    !gnuai_load_path_allowed(line + 5))
 			return -EACCES;
+		if (nl)
+			line[count - 1] = '\n';	/* restore: write_kern
+						 * strips it itself */
 	}
-	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdev->ch);
+	/* pass the ORIGINAL count and buffer: gnuai_ch_write_kern strips
+	 * the one trailing newline itself (single strip) */
+	ret = gnuai_ch_write_kern(f, line, count, ppos, &gdev->cdev.ch);
 
 	if (ret > 0)
 		queue_work(system_wq, &gdev->work);
 	return ret;
-}
-
-static __poll_t neuron_poll(struct file *f, poll_table *wait)
-{
-	return gnuai_ch_poll(f, wait, &gdev->ch);
 }
 
 /* Import a dma-buf (GPU or udmabuf) and map it (6.12 API: the mapping
@@ -540,7 +582,7 @@ static int gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
 		ret = -EINVAL;
 		goto out_put;
 	}
-	gdev->att = dma_buf_attach(gdev->dbuf, gdev->misc.this_device);
+	gdev->att = dma_buf_attach(gdev->dbuf, gdev->cdev.misc.this_device);
 	if (IS_ERR(gdev->att)) {
 		ret = PTR_ERR(gdev->att);
 		goto out_put;
@@ -631,6 +673,12 @@ static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			mutex_unlock(&gdev->state_lock);
 			return -EINVAL;
 		}
+		/* same weight cap as the text 'load' path (anti-DoS forward) */
+		if (len / sizeof(s32) > GNUAI_MAX_WEIGHTS) {
+			gnuai_dma_release();
+			mutex_unlock(&gdev->state_lock);
+			return -EFBIG;
+		}
 		w = kvmalloc(len, GFP_KERNEL);
 		if (!w) {
 			gnuai_dma_release();
@@ -663,10 +711,10 @@ static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 static const struct file_operations neuron_fops = {
 	.owner		= THIS_MODULE,
-	.read		= neuron_read,
+	.read		= gnuai_chdev_read,
 	.write		= neuron_write,
 	.unlocked_ioctl	= neuron_ioctl,
-	.poll		= neuron_poll,
+	.poll		= gnuai_chdev_poll,
 };
 
 static int __init gnuai_neuron_init(void)
@@ -676,22 +724,22 @@ static int __init gnuai_neuron_init(void)
 	gdev = kzalloc(sizeof(*gdev), GFP_KERNEL);
 	if (!gdev)
 		return -ENOMEM;
-	ret = gnuai_channel_init(&gdev->ch, GNUAI_DEV_NEURON, GNUAI_LINE_MAX);
+	ret = gnuai_channel_init(&gdev->cdev.ch, GNUAI_DEV_NEURON, GNUAI_LINE_MAX);
 	if (ret)
 		goto err_free;
 	mutex_init(&gdev->state_lock);
 	INIT_WORK(&gdev->work, gnuai_neuron_work);
-	gdev->misc.minor = MISC_DYNAMIC_MINOR;
-	gdev->misc.name = GNUAI_DEV_NEURON;
-	gdev->misc.fops = &neuron_fops;
-	gdev->misc.mode = 0660;
-	ret = misc_register(&gdev->misc);
+	gdev->cdev.misc.minor = MISC_DYNAMIC_MINOR;
+	gdev->cdev.misc.name = GNUAI_DEV_NEURON;
+	gdev->cdev.misc.fops = &neuron_fops;
+	gdev->cdev.misc.mode = 0660;
+	ret = misc_register(&gdev->cdev.misc);
 	if (ret)
 		goto err_ch;
 	return 0;
 
 err_ch:
-	gnuai_channel_free(&gdev->ch);
+	gnuai_channel_free(&gdev->cdev.ch);
 err_free:
 	kfree(gdev);
 	gdev = NULL;
@@ -702,13 +750,13 @@ static void __exit gnuai_neuron_exit(void)
 {
 	if (!gdev)
 		return;
-	misc_deregister(&gdev->misc);
+	misc_deregister(&gdev->cdev.misc);
 	cancel_work_sync(&gdev->work);
 	gnuai_dma_release();
-	gnuai_channel_free(&gdev->ch);
+	gnuai_channel_free(&gdev->cdev.ch);
 	kvfree(gdev->weights);
-	kvfree(gdev->state);
 	kvfree(gdev->act);
+	kvfree(gdev->act2);
 	kfree(gdev);
 	gdev = NULL;
 }

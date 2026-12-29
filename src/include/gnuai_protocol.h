@@ -34,8 +34,6 @@
 #define GNUAI_MAX_IO		1024
 #define GNUAI_MAX_TOPO		64
 #define GNUAI_MAX_INSTANCES	256
-#define GNUAI_MAX_NODES		32
-#define GNUAI_MAX_MODELS	64
 
 /* Security (kernel-team / offensive-team agents):
  * - cap on the weights of a loaded model (anti-DoS CPU forward pass);

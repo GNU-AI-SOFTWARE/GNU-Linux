@@ -34,8 +34,7 @@ struct gnuai_run {
 };
 
 struct gnuai_orch_dev {
-	struct gnuai_channel	ch;
-	struct miscdevice	misc;
+	struct gnuai_chdev	cdev;	/* MUST stay first (shared fops) */
 	struct list_head	queue;
 	spinlock_t		qlock;	/* protects queue + qlen + next_id */
 	unsigned int		qlen;	/* current queue depth (anti-flood) */
@@ -46,6 +45,32 @@ struct gnuai_orch_dev {
 };
 
 static struct gnuai_orch_dev *gorch;
+
+/* Allocate and enqueue one run (queue-depth capped, anti-flood); on
+ * success *run_id receives the new id.  Shared by the text write path and
+ * the GNUAI_ORCH_SUBMIT ioctl.  Returns 0, -ENOMEM or -EBUSY. */
+static int orch_enqueue(struct gnuai_orch_dev *o,
+			const struct gnuai_run_desc *desc, u64 *run_id)
+{
+	struct gnuai_run *run = kzalloc(sizeof(*run), GFP_KERNEL);
+
+	if (!run)
+		return -ENOMEM;
+	run->desc = *desc;
+	spin_lock(&o->qlock);
+	if (o->qlen >= GNUAI_ORCH_QUEUE_MAX) {
+		spin_unlock(&o->qlock);
+		kfree(run);
+		return -EBUSY;
+	}
+	run->run_id = o->next_id++;
+	run->state = GNUAI_RUN_SUBMITTED;
+	list_add_tail(&run->list, &o->queue);
+	o->qlen++;
+	spin_unlock(&o->qlock);
+	*run_id = run->run_id;
+	return 0;
+}
 
 static ssize_t fleet_online_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
@@ -100,14 +125,8 @@ static void gnuai_orch_work(struct work_struct *w)
 	snprintf(resp, sizeof(resp),
 		 "{\"run_id\": %llu, \"state\": \"done\", \"instances\": %u}",
 		 run->run_id, run->desc.instances);
-	gnuai_channel_push_out(&o->ch, resp, strlen(resp));
+	gnuai_channel_push_out(&o->cdev.ch, resp, strlen(resp));
 	kfree(run);
-}
-
-static ssize_t orch_read(struct file *f, char __user *ubuf, size_t count,
-			 loff_t *ppos)
-{
-	return gnuai_ch_read(f, ubuf, count, ppos, &gorch->ch);
 }
 
 static ssize_t orch_write(struct file *f, const char __user *ubuf,
@@ -124,7 +143,7 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 	if (len >= sizeof(line))
 		return -EMSGSIZE;
 	/* CPU anti-flood: same token bucket as the line channels */
-	if (!gnuai_channel_ratelimit(&gorch->ch))
+	if (!gnuai_channel_ratelimit(&gorch->cdev.ch))
 		return -EBUSY;
 	if (copy_from_user(line, ubuf, len))
 		return -EFAULT;
@@ -141,38 +160,30 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 		snprintf(resp, sizeof(resp),
 			 "{\"run_id\": %llu, \"state\": \"idle\", \"queue_len\": %u, \"online\": %d}",
 			 gorch->next_id - 1, q, atomic_read(&gorch->online));
-		gnuai_channel_push_out(&gorch->ch, resp, strlen(resp));
+		gnuai_channel_push_out(&gorch->cdev.ch, resp, strlen(resp));
 		return (ssize_t) count;
 	}
-	/* otherwise: enqueue as a run descriptor line */
+	/* otherwise: enqueue as a run descriptor line (the descriptor is
+	 * ~4 KiB: keep it off the kernel stack) */
 	{
-		struct gnuai_run *run = kzalloc(sizeof(*run), GFP_KERNEL);
-		ssize_t ret;
+		struct gnuai_run_desc *desc = kzalloc(sizeof(*desc), GFP_KERNEL);
+		u64 run_id;
+		int r;
 
-		if (!run)
+		if (!desc)
 			return -ENOMEM;
-		run->desc.instances = 1;
-		strscpy(run->desc.aggregate, "mean",
-			sizeof(run->desc.aggregate));
-		spin_lock(&gorch->qlock);
-		/* memory anti-flood: cap the queue depth, refuse with -EBUSY */
-		if (gorch->qlen >= GNUAI_ORCH_QUEUE_MAX) {
-			spin_unlock(&gorch->qlock);
-			kfree(run);
-			return -EBUSY;
-		}
-		run->run_id = gorch->next_id++;
-		run->state = GNUAI_RUN_SUBMITTED;
-		list_add_tail(&run->list, &gorch->queue);
-		gorch->qlen++;
-		spin_unlock(&gorch->qlock);
+		desc->instances = 1;
+		strscpy(desc->aggregate, "mean", sizeof(desc->aggregate));
+		r = orch_enqueue(gorch, desc, &run_id);
+		kvfree(desc);
+		if (r)
+			return r;
 		snprintf(resp, sizeof(resp),
 			 "{\"run_id\": %llu, \"state\": \"submitted\"}",
-			 run->run_id);
-		gnuai_channel_push_out(&gorch->ch, resp, strlen(resp));
+			 run_id);
+		gnuai_channel_push_out(&gorch->cdev.ch, resp, strlen(resp));
 		queue_work(system_wq, &gorch->work);
-		ret = (ssize_t) count;
-		return ret;
+		return (ssize_t) count;
 	}
 }
 
@@ -189,14 +200,15 @@ static long orch_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		/* the descriptor carries a 4 KiB input vector: keep it off
 		 * the kernel stack (16 KiB, -Wframe-larger-than=2048) */
 		struct gnuai_run_desc *d;
-		struct gnuai_run *run;
+		u64 run_id = 0;
 		char resp[128];
+		int r;
 
 		if (_IOC_DIR(cmd) != _IOC_DIR(GNUAI_ORCH_SUBMIT) ||
 		    _IOC_SIZE(cmd) != sizeof(struct gnuai_run_desc))
 			return -EINVAL;
 		/* CPU anti-flood: same token bucket as the line channels */
-		if (!gnuai_channel_ratelimit(&gorch->ch))
+		if (!gnuai_channel_ratelimit(&gorch->cdev.ch))
 			return -EBUSY;
 		d = kvzalloc(sizeof(*d), GFP_KERNEL);
 		if (!d)
@@ -210,31 +222,16 @@ static long orch_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			kvfree(d);
 			return -EINVAL;
 		}
-		run = kzalloc(sizeof(*run), GFP_KERNEL);
-		if (!run) {
-			kvfree(d);
-			return -ENOMEM;
-		}
-		run->desc = *d;
+		r = orch_enqueue(gorch, d, &run_id);
 		kvfree(d);
-		spin_lock(&gorch->qlock);
-		/* memory anti-flood: cap the queue depth, refuse -EBUSY */
-		if (gorch->qlen >= GNUAI_ORCH_QUEUE_MAX) {
-			spin_unlock(&gorch->qlock);
-			kfree(run);
-			return -EBUSY;
-		}
-		run->run_id = gorch->next_id++;
-		run->state = GNUAI_RUN_SUBMITTED;
-		list_add_tail(&run->list, &gorch->queue);
-		gorch->qlen++;
-		spin_unlock(&gorch->qlock);
+		if (r)
+			return r;
 		snprintf(resp, sizeof(resp),
 			 "{\"run_id\": %llu, \"state\": \"submitted\"}",
-			 run->run_id);
-		gnuai_channel_push_out(&gorch->ch, resp, strlen(resp));
+			 run_id);
+		gnuai_channel_push_out(&gorch->cdev.ch, resp, strlen(resp));
 		queue_work(system_wq, &gorch->work);
-		return (long) run->run_id;
+		return (long) run_id;
 	}
 	case _IOC_NR(GNUAI_ORCH_CANCEL): {
 		__u64 run_id;
@@ -267,17 +264,12 @@ static long orch_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	}
 }
 
-static __poll_t orch_poll(struct file *f, poll_table *wait)
-{
-	return gnuai_ch_poll(f, wait, &gorch->ch);
-}
-
 static const struct file_operations orch_fops = {
 	.owner		= THIS_MODULE,
-	.read		= orch_read,
+	.read		= gnuai_chdev_read,
 	.write		= orch_write,
 	.unlocked_ioctl	= orch_ioctl,
-	.poll		= orch_poll,
+	.poll		= gnuai_chdev_poll,
 };
 
 static int __init gnuai_orch_init(void)
@@ -287,7 +279,7 @@ static int __init gnuai_orch_init(void)
 	gorch = kzalloc(sizeof(*gorch), GFP_KERNEL);
 	if (!gorch)
 		return -ENOMEM;
-	ret = gnuai_channel_init(&gorch->ch, GNUAI_DEV_ORCH, GNUAI_LINE_MAX);
+	ret = gnuai_channel_init(&gorch->cdev.ch, GNUAI_DEV_ORCH, GNUAI_LINE_MAX);
 	if (ret)
 		goto err_free;
 	INIT_LIST_HEAD(&gorch->queue);
@@ -296,11 +288,11 @@ static int __init gnuai_orch_init(void)
 	atomic_set(&gorch->online, 32);
 	INIT_WORK(&gorch->work, gnuai_orch_work);
 
-	gorch->misc.minor = MISC_DYNAMIC_MINOR;
-	gorch->misc.name = GNUAI_DEV_ORCH;
-	gorch->misc.fops = &orch_fops;
-	gorch->misc.mode = 0660;
-	ret = misc_register(&gorch->misc);
+	gorch->cdev.misc.minor = MISC_DYNAMIC_MINOR;
+	gorch->cdev.misc.name = GNUAI_DEV_ORCH;
+	gorch->cdev.misc.fops = &orch_fops;
+	gorch->cdev.misc.mode = 0660;
+	ret = misc_register(&gorch->cdev.misc);
 	if (ret)
 		goto err_ch;
 
@@ -317,9 +309,9 @@ static int __init gnuai_orch_init(void)
 err_kobj:
 	kobject_put(gorch->kobj);
 err_misc:
-	misc_deregister(&gorch->misc);
+	misc_deregister(&gorch->cdev.misc);
 err_ch:
-	gnuai_channel_free(&gorch->ch);
+	gnuai_channel_free(&gorch->cdev.ch);
 err_free:
 	kfree(gorch);
 	gorch = NULL;
@@ -334,7 +326,7 @@ static void __exit gnuai_orch_exit(void)
 		return;
 	sysfs_remove_group(gorch->kobj, &gnuai_orch_group);
 	kobject_put(gorch->kobj);
-	misc_deregister(&gorch->misc);
+	misc_deregister(&gorch->cdev.misc);
 	cancel_work_sync(&gorch->work);
 	spin_lock(&gorch->qlock);
 	list_for_each_entry_safe(run, tmp, &gorch->queue, list) {
@@ -342,7 +334,7 @@ static void __exit gnuai_orch_exit(void)
 		kfree(run);
 	}
 	spin_unlock(&gorch->qlock);
-	gnuai_channel_free(&gorch->ch);
+	gnuai_channel_free(&gorch->cdev.ch);
 	kfree(gorch);
 	gorch = NULL;
 }

@@ -29,11 +29,6 @@
 /* which node a file represents */
 enum gnuai_node_kind { NODE_ORCH, NODE_DB, NODE_LLM };
 
-struct gnuai_inode_info {
-	enum gnuai_node_kind kind;
-	int instance;		/* for NODE_LLM */
-};
-
 /* forward declarations: fill_super needs the ops defined below */
 static const struct super_operations gnuai_sops;
 static const struct inode_operations gnuai_dir_iops;
@@ -61,7 +56,7 @@ static int gnuai_fill_super(struct super_block *sb, void *data, int silent)
 
 /* --- file operations: forward to the char device ------------------- */
 
-static const char *node_dev(enum gnuai_node_kind kind, int instance)
+static const char *node_dev(enum gnuai_node_kind kind)
 {
 	switch (kind) {
 	case NODE_ORCH:	return GNUAI_DEV_ORCH;
@@ -88,7 +83,7 @@ static ssize_t gnuai_node_xfer(struct file *f, void __user *ubuf,
 		return 0;
 	if (count > GNUAI_LINE_MAX)
 		return -EMSGSIZE;
-	snprintf(devpath, sizeof(devpath), "/dev/%s", node_dev(kind, 0));
+	snprintf(devpath, sizeof(devpath), "/dev/%s", node_dev(kind));
 	dev = filp_open(devpath, O_RDWR, 0);
 	if (IS_ERR(dev))
 		return PTR_ERR(dev);

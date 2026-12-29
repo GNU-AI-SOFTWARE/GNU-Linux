@@ -19,8 +19,7 @@
 #include "../gnuai-core/gnuai_core.h"
 
 struct gnuai_db_dev {
-	struct gnuai_channel	ch;
-	struct miscdevice	misc;
+	struct gnuai_chdev	cdev;	/* MUST stay first (shared fops) */
 	struct work_struct	work;
 	atomic64_t		writes;	/* rows written, metrics */
 };
@@ -36,7 +35,7 @@ static void gnuai_db_work(struct work_struct *w)
 
 	/* line-oriented: pop exactly ONE command line (bounded), never a
 	 * 1023-byte chunk that could span several lines */
-	len = gnuai_channel_pop_line(&d->ch, line, sizeof(line));
+	len = gnuai_channel_pop_line(&d->cdev.ch, line, sizeof(line));
 	if (len <= 0)
 		return;
 
@@ -52,13 +51,7 @@ static void gnuai_db_work(struct work_struct *w)
 	} else {
 		snprintf(resp, sizeof(resp), "{\"status\": true}");
 	}
-	gnuai_channel_push_out(&d->ch, resp, strlen(resp));
-}
-
-static ssize_t db_read(struct file *f, char __user *ubuf, size_t count,
-		       loff_t *ppos)
-{
-	return gnuai_ch_read(f, ubuf, count, ppos, &gdb->ch);
+	gnuai_channel_push_out(&d->cdev.ch, resp, strlen(resp));
 }
 
 static ssize_t db_write(struct file *f, const char __user *ubuf,
@@ -71,23 +64,18 @@ static ssize_t db_write(struct file *f, const char __user *ubuf,
 	 * error instead of leaving a partial line desyncing the fifo. */
 	if (count > 1022)
 		return -EMSGSIZE;
-	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdb->ch);
+	ret = gnuai_ch_write(f, ubuf, count, ppos, &gdb->cdev.ch);
 
 	if (ret > 0)
 		queue_work(system_wq, &gdb->work);
 	return ret;
 }
 
-static __poll_t db_poll(struct file *f, poll_table *wait)
-{
-	return gnuai_ch_poll(f, wait, &gdb->ch);
-}
-
 static const struct file_operations db_fops = {
 	.owner	= THIS_MODULE,
-	.read	= db_read,
+	.read	= gnuai_chdev_read,
 	.write	= db_write,
-	.poll	= db_poll,
+	.poll	= gnuai_chdev_poll,
 };
 
 static int __init gnuai_db_init(void)
@@ -97,22 +85,22 @@ static int __init gnuai_db_init(void)
 	gdb = kzalloc(sizeof(*gdb), GFP_KERNEL);
 	if (!gdb)
 		return -ENOMEM;
-	ret = gnuai_channel_init(&gdb->ch, GNUAI_DEV_DB, GNUAI_LINE_MAX);
+	ret = gnuai_channel_init(&gdb->cdev.ch, GNUAI_DEV_DB, GNUAI_LINE_MAX);
 	if (ret)
 		goto err_free;
 	INIT_WORK(&gdb->work, gnuai_db_work);
 	atomic64_set(&gdb->writes, 0);
-	gdb->misc.minor = MISC_DYNAMIC_MINOR;
-	gdb->misc.name = GNUAI_DEV_DB;
-	gdb->misc.fops = &db_fops;
-	gdb->misc.mode = 0660;
-	ret = misc_register(&gdb->misc);
+	gdb->cdev.misc.minor = MISC_DYNAMIC_MINOR;
+	gdb->cdev.misc.name = GNUAI_DEV_DB;
+	gdb->cdev.misc.fops = &db_fops;
+	gdb->cdev.misc.mode = 0660;
+	ret = misc_register(&gdb->cdev.misc);
 	if (ret)
 		goto err_ch;
 	return 0;
 
 err_ch:
-	gnuai_channel_free(&gdb->ch);
+	gnuai_channel_free(&gdb->cdev.ch);
 err_free:
 	kfree(gdb);
 	gdb = NULL;
@@ -123,9 +111,9 @@ static void __exit gnuai_db_exit(void)
 {
 	if (!gdb)
 		return;
-	misc_deregister(&gdb->misc);
+	misc_deregister(&gdb->cdev.misc);
 	cancel_work_sync(&gdb->work);
-	gnuai_channel_free(&gdb->ch);
+	gnuai_channel_free(&gdb->cdev.ch);
 	kfree(gdb);
 	gdb = NULL;
 }

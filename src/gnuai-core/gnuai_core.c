@@ -266,13 +266,12 @@ int gnuai_channel_pop_line(struct gnuai_channel *ch, char *buf,
 }
 EXPORT_SYMBOL_GPL(gnuai_channel_pop_line);
 
-ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
-		       loff_t *ppos, struct gnuai_channel *ch)
+ssize_t gnuai_ch_write_kern(struct file *f, const char *kbuf, size_t count,
+			    loff_t *ppos, struct gnuai_channel *ch)
 {
-	char *tmp;
 	int ret;
 
-	if (!ch || !ubuf)
+	if (!ch || !kbuf)
 		return -EINVAL;
 	if (count == 0)
 		return 0;
@@ -282,6 +281,35 @@ ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 	if (!gnuai_channel_ratelimit(ch))
 		return -EBUSY;
 
+	/* strip one trailing newline, the protocol is line-based */
+	if (kbuf[count - 1] == '\n')
+		count--;
+	if (count == 0)
+		/* only a newline: an empty command (write returning 0 here
+		 * would make the shell retry the write forever) */
+		return -EINVAL;
+	ret = gnuai_channel_push_in(ch, kbuf, count);
+	if (ret)
+		return ret;
+	/* the number of payload bytes queued (the stripped newline is not
+	 * counted): write(2) must report what was consumed, not count+1 */
+	return (ssize_t) count;
+}
+EXPORT_SYMBOL_GPL(gnuai_ch_write_kern);
+
+ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
+		       loff_t *ppos, struct gnuai_channel *ch)
+{
+	char *tmp;
+	ssize_t ret;
+
+	if (!ch || !ubuf)
+		return -EINVAL;
+	if (count == 0)
+		return 0;
+	if (count > GNUAI_LINE_MAX)
+		return -EMSGSIZE;
+
 	tmp = kmalloc(count, GFP_KERNEL);
 	if (!tmp)
 		return -ENOMEM;
@@ -289,16 +317,44 @@ ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 		kfree(tmp);
 		return -EFAULT;
 	}
-	/* strip one trailing newline, the protocol is line-based */
-	if (count > 0 && tmp[count - 1] == '\n')
-		count--;
-	ret = gnuai_channel_push_in(ch, tmp, count);
+	ret = gnuai_ch_write_kern(f, tmp, count, ppos, ch);
 	kfree(tmp);
-	if (ret)
-		return ret;
-	return (ssize_t) count + 1;	/* the newline counts as written */
+	return ret;
 }
 EXPORT_SYMBOL_GPL(gnuai_ch_write);
+
+/* --- shared file_operations delegators for /dev/gnuai-* miscdevices --- */
+
+static struct gnuai_channel *chdev_channel(struct file *f)
+{
+	struct miscdevice *m = f->private_data;
+	struct gnuai_chdev *d;
+
+	if (!m)
+		return NULL;
+	d = container_of(m, struct gnuai_chdev, misc);
+	return &d->ch;
+}
+
+ssize_t gnuai_chdev_read(struct file *f, char __user *ubuf, size_t count,
+			 loff_t *ppos)
+{
+	return gnuai_ch_read(f, ubuf, count, ppos, chdev_channel(f));
+}
+EXPORT_SYMBOL_GPL(gnuai_chdev_read);
+
+ssize_t gnuai_chdev_write(struct file *f, const char __user *ubuf, size_t count,
+			  loff_t *ppos)
+{
+	return gnuai_ch_write(f, ubuf, count, ppos, chdev_channel(f));
+}
+EXPORT_SYMBOL_GPL(gnuai_chdev_write);
+
+__poll_t gnuai_chdev_poll(struct file *f, poll_table *wait)
+{
+	return gnuai_ch_poll(f, wait, chdev_channel(f));
+}
+EXPORT_SYMBOL_GPL(gnuai_chdev_poll);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("GNU AI Linux core: line channels for the translator nodes");

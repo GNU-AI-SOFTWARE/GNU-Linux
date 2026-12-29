@@ -37,7 +37,13 @@ static inline int gnuai_open_node(const char *path)
 		return -1;
 	memcpy(buf, cmd, len);
 	buf[len] = '\n';
-	return write(fd, buf, total) == (ssize_t) total ? 0 : -1;
+	/* the kernel write path counts the payload bytes, not the
+	 * stripped trailing newline */
+	{
+		ssize_t n = write(fd, buf, total);
+
+		return (n == (ssize_t) total || n == (ssize_t) len) ? 0 : -1;
+	}
 }
 
 /* Read one response line (poll with timeout ms). */

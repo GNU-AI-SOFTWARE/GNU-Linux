@@ -30,6 +30,15 @@ struct gnuai_channel {
 	unsigned int	rl_tokens;
 };
 
+/* Common prefix of every /dev/gnuai-* device: embedding it first in the
+ * module's private struct lets the shared file_operations delegators
+ * recover the channel from file->private_data (misc_open() sets it to
+ * the miscdevice) via container_of(). */
+struct gnuai_chdev {
+	struct gnuai_channel	ch;
+	struct miscdevice	misc;
+};
+
 int gnuai_channel_init(struct gnuai_channel *ch, const char *name,
 		       unsigned int line_cap);
 void gnuai_channel_free(struct gnuai_channel *ch);
@@ -58,9 +67,24 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 ssize_t gnuai_ch_write(struct file *f, const char __user *ubuf, size_t count,
 		       loff_t *ppos, struct gnuai_channel *ch);
 
+/* Same as gnuai_ch_write but the line has ALREADY been copied into a
+ * kernel buffer by the caller (single copy_from_user, no TOCTOU). */
+ssize_t gnuai_ch_write_kern(struct file *f, const char *kbuf, size_t count,
+			    loff_t *ppos, struct gnuai_channel *ch);
+
 /* file_operations .poll helper: EPOLLIN when a response is pending,
  * EPOLLOUT while the input fifo has room. */
 __poll_t gnuai_ch_poll(struct file *f, poll_table *wait,
 		       struct gnuai_channel *ch);
+
+/* Ready-made file_operations delegators for a miscdevice whose owning
+ * struct embeds struct gnuai_chdev as its first member: they recover the
+ * channel from file->private_data (set by misc_open()).  Modules whose
+ * read/write/poll need extra logic keep their own wrapper. */
+ssize_t gnuai_chdev_read(struct file *f, char __user *ubuf, size_t count,
+			 loff_t *ppos);
+ssize_t gnuai_chdev_write(struct file *f, const char __user *ubuf, size_t count,
+			  loff_t *ppos);
+__poll_t gnuai_chdev_poll(struct file *f, poll_table *wait);
 
 #endif /* _GNUAI_CORE_H */
