@@ -30,20 +30,24 @@ static inline int gnuai_open_node(const char *path)
 {
 	size_t len = strlen(cmd);
 	size_t total;
+	char *buf;
+	ssize_t n;
+
 	if (ckd_add(&total, len, 1))
 		return -1;
-	char buf[GNUAI_LINE_MAX];
-	if (total > sizeof buf)
+	if (total > GNUAI_LINE_MAX)
+		return -1;
+	/* heap-allocate: up to 1 MiB, too big for a stack frame */
+	buf = malloc(total);
+	if (!buf)
 		return -1;
 	memcpy(buf, cmd, len);
 	buf[len] = '\n';
 	/* the kernel write path counts the payload bytes, not the
 	 * stripped trailing newline */
-	{
-		ssize_t n = write(fd, buf, total);
-
-		return (n == (ssize_t) total || n == (ssize_t) len) ? 0 : -1;
-	}
+	n = write(fd, buf, total);
+	free(buf);
+	return (n == (ssize_t) total || n == (ssize_t) len) ? 0 : -1;
 }
 
 /* Read one response line (poll with timeout ms). */

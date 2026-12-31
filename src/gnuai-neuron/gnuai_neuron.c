@@ -107,10 +107,20 @@ static void gnuai_forward(struct gnuai_neuron_dev *d, const s32 *in,
 		int j, k;
 
 		for (j = 0; j < nout; j++) {
-			s64 s = 0;
+			/* __int128 accumulator: one product is up to 2^62 and
+			 * nin up to 4096, so the s64 sum overflows (UB) */
+			__int128 s = 0;
+			s64 x;
+
 			for (k = 0; k < nin; k++)
-				s += (s64) wptr[j * nin + k] * src[k];
-			dst[j] = sigmoid_q16((s32) (s >> 16));
+				s += (__int128) wptr[j * nin + k] * src[k];
+			/* saturate to the s32 domain before the sigmoid */
+			x = (s64) (s >> 16);
+			if (x > (s64) S32_MAX)
+				x = S32_MAX;
+			if (x < (s64) S32_MIN)
+				x = S32_MIN;
+			dst[j] = sigmoid_q16((s32) x);
 		}
 		wptr += (size_t) nin * nout;	/* flat row-major layout */
 		src = dst;
@@ -167,9 +177,13 @@ static int gnuai_parse_q16(const char **pp, s32 *out)
 	for (i = 0; i < frac; i++)
 		scale *= 10;
 	v = ip * GNUAI_ONE + (fp * GNUAI_ONE) / scale;
+	/* apply the sign BEFORE the range check: -32768.0 is exactly
+	 * S32_MIN in Q16.16 and must be accepted, +32768.0 must not */
+	if (neg)
+		v = -v;
 	if (v > (s64) S32_MAX || v < (s64) S32_MIN)
 		return -EINVAL;
-	*out = (s32) (neg ? -v : v);
+	*out = (s32) v;
 	*pp = p;
 	return 0;
 }
@@ -407,6 +421,10 @@ static int gnuai_parse_topo(struct gnuai_neuron_dev *d, const char *s,
 		else if (p < end)
 			return -EINVAL;
 	}
+	/* more than GNUAI_MAX_LAYERS layers: the loop above stopped on the
+	 * layer cap with input left — reject instead of silently truncating */
+	if (p != end)
+		return -EINVAL;
 	if (n < 2)
 		return -EINVAL;
 	/* full success: commit */
@@ -567,7 +585,6 @@ static ssize_t neuron_write(struct file *f, const char __user *ubuf,
  * gdev so gnuai_dma_release() can undo everything. */
 static int gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
 {
-	struct sg_table *sgt;
 	int ret;
 
 	if (!x->buf_fd || x->buf_len == 0 || x->buf_len > (64u << 20))
@@ -587,25 +604,17 @@ static int gnuai_dma_import(struct gnuai_dma_xfer *x, size_t *out_len)
 		ret = PTR_ERR(gdev->att);
 		goto out_put;
 	}
-	sgt = dma_buf_map_attachment(gdev->att, DMA_BIDIRECTIONAL);
-	if (IS_ERR(sgt)) {
-		ret = PTR_ERR(sgt);
-		goto out_detach;
-	}
-	if (sgt->nents != 1) {	/* we need one contiguous mapping */
-		ret = -EINVAL;
-		goto out_unmap;
-	}
+	/* map straight to a contiguous virtual address: dma_buf_vmap fails
+	 * for non-contiguous buffers, so no separate
+	 * dma_buf_map_attachment() pass is needed just to count nents
+	 * (that extra mapping is what spammed the kernel log) */
 	ret = dma_buf_vmap(gdev->dbuf, &gdev->dma_map);
 	if (ret)
-		goto out_unmap;
+		goto out_detach;
 	gdev->dma_mapped = true;
-	dma_buf_unmap_attachment(gdev->att, sgt, DMA_BIDIRECTIONAL);
 	*out_len = x->buf_len;
 	return 0;
 
-out_unmap:
-	dma_buf_unmap_attachment(gdev->att, sgt, DMA_BIDIRECTIONAL);
 out_detach:
 	dma_buf_detach(gdev->dbuf, gdev->att);
 out_put:
@@ -694,15 +703,10 @@ static long neuron_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return 0;
 	}
 	case GNUAI_NEURON_FORWARD:
-		/* GPU path: input activations arrive as dma-buf */
-		ret = gnuai_dma_import(&x, &len);
-		if (ret) {
-			mutex_unlock(&gdev->state_lock);
-			return ret;
-		}
-		gnuai_dma_release();
+		/* GPU forward is not implemented yet: report -ENOSYS
+		 * instead of a silent success that does nothing */
 		mutex_unlock(&gdev->state_lock);
-		return 0;
+		return -ENOSYS;
 	default:
 		mutex_unlock(&gdev->state_lock);
 		return -ENOTTY;

@@ -150,12 +150,12 @@ static ssize_t orch_write(struct file *f, const char __user *ubuf,
 	line[len] = '\0';
 
 	if (strstr(line, "\"command\": \"status\"")) {
-		unsigned int q = 0;
-		struct gnuai_run *r;
+		unsigned int q;
 
+		/* qlen is maintained under qlock by enqueue/dequeue: no
+		 * need to walk the whole queue here */
 		spin_lock(&gorch->qlock);
-		list_for_each_entry(r, &gorch->queue, list)
-			q++;
+		q = gorch->qlen;
 		spin_unlock(&gorch->qlock);
 		snprintf(resp, sizeof(resp),
 			 "{\"run_id\": %llu, \"state\": \"idle\", \"queue_len\": %u, \"online\": %d}",

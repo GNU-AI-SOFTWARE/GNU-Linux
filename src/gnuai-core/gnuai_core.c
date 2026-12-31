@@ -146,10 +146,8 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	mutex_lock(&ch->lock);
 	avail = kfifo_len(&ch->out);
 	n = min_t(size_t, count, avail);
-	if (n == 0) {
-		mutex_unlock(&ch->lock);
-		return 0;
-	}
+	/* n > 0 here: count > 0 was checked above and the fifo was
+	 * non-empty when we waited/checked above */
 	tmp = kmalloc(n, GFP_KERNEL);
 	if (!tmp) {
 		mutex_unlock(&ch->lock);

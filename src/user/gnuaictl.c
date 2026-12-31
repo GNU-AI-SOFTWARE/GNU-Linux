@@ -27,9 +27,13 @@ static int do_mount(const char *dir)
 
 int main(int argc, char **argv)
 {
-	char resp[GNUAI_LINE_MAX];
+	char *resp;
 	int fd;
 
+	/* GNUAI_LINE_MAX is 1 MiB: heap-allocate, never a stack buffer */
+	resp = malloc(GNUAI_LINE_MAX);
+	if (!resp)
+		return 1;
 	if (argc >= 3 && strcmp(argv[1], "--mount") == 0)
 		return do_mount(argv[2]);
 	if (argc < 3) {
@@ -49,12 +53,14 @@ int main(int argc, char **argv)
 		close(fd);
 		return 1;
 	}
-	if (gnuai_recv(fd, resp, sizeof resp, 30000)) {
+	if (gnuai_recv(fd, resp, GNUAI_LINE_MAX, 30000)) {
 		fprintf(stderr, "gnuaictl: no answer\n");
 		close(fd);
+		free(resp);
 		return 1;
 	}
 	printf("%s\n", resp);
 	close(fd);
+	free(resp);
 	return 0;
 }

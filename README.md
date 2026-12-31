@@ -68,9 +68,11 @@ License: GPL-3.0-or-later — © 2026 Claire Marie Coralie Énée
 The `/dev/gnuai-*` devices are `root:gnuai 0660` (udev rule
 `udev/99-gnuai.rules`). Users `claire`, `marie`, `coralie`
 (group `gnuai`) can use `gnuaictl` directly; a user outside the group
-gets `Permission denied`. The `gnuai` filesystem is mountable in a
-user namespace (`FS_USERNS_MOUNT`): `unshare -rm` then
-`mount -t gnuai none ~/mnt-gnuai`.
+gets `Permission denied`. The `gnuai` filesystem is **not** mountable in
+an unprivileged user namespace: `gnuai_fs` deliberately does not set
+`FS_USERNS_MOUNT` (an unprivileged userns must not reach the
+`/dev/gnuai-*` backends), so mounting needs `CAP_SYS_ADMIN`:
+`sudo mount -t gnuai none /gnuai`.
 
 ## Running inference on the host (equivalent of launch_inference.py)
 

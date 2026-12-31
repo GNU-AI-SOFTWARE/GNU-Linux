@@ -12,6 +12,47 @@
 
 static PGconn *pg;
 
+/* Conservative guard: PQexec() happily runs multi-statement strings, so
+ * a crafted command could chain several statements.  Reject any input
+ * containing a ';' outside SQL quotes (single-quoted literals with ''
+ * escapes, double-quoted identifiers with "" escapes). */
+static int sql_single_statement(const char *s)
+{
+	int in_squote = 0, in_dquote = 0;
+
+	for (; *s; s++) {
+		if (in_squote) {
+			if (*s == '\'') {
+				if (s[1] == '\'')
+					s++;	/* escaped quote */
+				else
+					in_squote = 0;
+			}
+			continue;
+		}
+		if (in_dquote) {
+			if (*s == '"') {
+				if (s[1] == '"')
+					s++;	/* escaped quote */
+				else
+					in_dquote = 0;
+			}
+			continue;
+		}
+		if (*s == '\'') {
+			in_squote = 1;
+			continue;
+		}
+		if (*s == '"') {
+			in_dquote = 1;
+			continue;
+		}
+		if (*s == ';')
+			return 0;
+	}
+	return 1;
+}
+
 static int pg_connect(void)
 {
 	const char *ci = getenv("GNUAI_PG_CONNINFO");
@@ -25,9 +66,13 @@ static int pg_connect(void)
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/gnuai-db";
-	char resp[GNUAI_LINE_MAX];
+	char *resp;
 	int fd;
 
+	/* GNUAI_LINE_MAX is 1 MiB: heap-allocate, never a stack buffer */
+	resp = malloc(GNUAI_LINE_MAX);
+	if (!resp)
+		return 1;
 	if (pg_connect()) {
 		fprintf(stderr, "db-daemon: PostgreSQL: %s\n",
 			PQerrorMessage(pg));
@@ -41,18 +86,25 @@ int main(int argc, char **argv)
 	}
 	printf("db-daemon: connected, serving %s\n", node);
 	for (;;) {
-		if (gnuai_recv(fd, resp, sizeof resp, -1))
+		if (gnuai_recv(fd, resp, GNUAI_LINE_MAX, -1))
 			break;
-		/* forward to PG; answer with the row count */
-		PGresult *r = PQexec(pg, resp);
-		snprintf(resp, sizeof resp, "{\"ok\": %s}",
-			 PQresultStatus(r) == PGRES_COMMAND_OK ||
-			 PQresultStatus(r) == PGRES_TUPLES_OK ? "true" : "false");
-		PQclear(r);
+		if (!sql_single_statement(resp)) {
+			snprintf(resp, GNUAI_LINE_MAX,
+				 "{\"ok\": false, \"error\": \"multi-statement SQL rejected\"}");
+		} else {
+			/* forward to PG; answer with the row count */
+			PGresult *r = PQexec(pg, resp);
+
+			snprintf(resp, GNUAI_LINE_MAX, "{\"ok\": %s}",
+				 PQresultStatus(r) == PGRES_COMMAND_OK ||
+				 PQresultStatus(r) == PGRES_TUPLES_OK ? "true" : "false");
+			PQclear(r);
+		}
 		if (gnuai_send(fd, resp))
 			break;
 	}
 	PQfinish(pg);
 	close(fd);
+	free(resp);
 	return 0;
 }

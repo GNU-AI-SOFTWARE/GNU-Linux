@@ -22,35 +22,17 @@ static int gpu_open(void)
 	return gpu_fd;
 }
 
-/* Allocate a dumb buffer and export it as a PRIME fd (dma-buf).
- * Used by the ioctl path: GNUAI_NEURON_LOAD/FORWARD carry this fd. */
-[[maybe_unused]] static int gpu_alloc_dma(size_t len, int *out_fd)
-{
-	struct drm_mode_create_dumb creq = { .height = 1, .bpp = 32 };
-	struct drm_mode_map_dumb mreq = {};
-	struct drm_prime_handle ph = { .handle = 0, .flags = DRM_CLOEXEC };
-	int ret;
-
-	if (ckd_mul(&creq.width, len, 8) || creq.width == 0)
-		return -1;
-	if (ioctl(gpu_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq))
-		return -1;
-	mreq.handle = creq.handle;
-	if (ioctl(gpu_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq))
-		return -1;
-	ph.handle = creq.handle;
-	if (ioctl(gpu_fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph))
-		return -1;
-	*out_fd = ph.fd;
-	(void) ret;
-	return 0;
-}
-
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/gnuai-neuron";
-	char resp[GNUAI_LINE_MAX];
-	int fd = gnuai_open_node(node);
+	char *resp;
+	int fd;
+
+	/* GNUAI_LINE_MAX is 1 MiB: heap-allocate, never a stack buffer */
+	resp = malloc(GNUAI_LINE_MAX);
+	if (!resp)
+		return 1;
+	fd = gnuai_open_node(node);
 
 	if (fd < 0) {
 		fprintf(stderr, "neuron-daemon: %s: %s\n", node,
@@ -64,12 +46,13 @@ int main(int argc, char **argv)
 		printf("neuron-daemon: GPU ready (dma-buf path enabled)\n");
 
 	for (;;) {
-		if (gnuai_recv(fd, resp, sizeof resp, -1))
+		if (gnuai_recv(fd, resp, GNUAI_LINE_MAX, -1))
 			break;	/* node closed */
 		/* echo engine answers back through the same node */
 		if (gnuai_send(fd, resp))
 			break;
 	}
 	close(fd);
+	free(resp);
 	return 0;
 }

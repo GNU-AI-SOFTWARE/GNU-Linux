@@ -29,9 +29,15 @@ static int count_neurons(void)
 int main(int argc, char **argv)
 {
 	const char *node = argc > 1 ? argv[1] : "/dev/gnuai-orch";
-	char resp[GNUAI_LINE_MAX];
+	char *resp;
 	char cmd[256];
-	int fd = gnuai_open_node(node);
+	int fd;
+
+	/* GNUAI_LINE_MAX is 1 MiB: heap-allocate, never a stack buffer */
+	resp = malloc(GNUAI_LINE_MAX);
+	if (!resp)
+		return 1;
+	fd = gnuai_open_node(node);
 
 	if (fd < 0) {
 		fprintf(stderr, "orch-daemon: %s: %s\n", node,
@@ -40,7 +46,7 @@ int main(int argc, char **argv)
 	}
 	printf("orch-daemon: fleet of %d neuron device(s)\n", count_neurons());
 	for (;;) {
-		if (gnuai_recv(fd, resp, sizeof resp, 5000))
+		if (gnuai_recv(fd, resp, GNUAI_LINE_MAX, 5000))
 			continue;
 		if (strstr(resp, "\"scale\"")) {
 			snprintf(cmd, sizeof cmd,
@@ -49,5 +55,6 @@ int main(int argc, char **argv)
 				break;
 		}
 	}
+	free(resp);
 	return 0;
 }
