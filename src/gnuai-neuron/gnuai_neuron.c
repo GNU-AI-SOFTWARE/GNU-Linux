@@ -207,6 +207,10 @@ static s32 f32_to_q16(u32 bits)
 	if (exp < -24)
 		return 0;
 	v = (s64) (mant | 0x800000u);	/* 1.x in 23-bit fixed */
+	/* v has 24 significant bits: shifting by exp >= 40 would
+	 * overflow s64 (UB).  Such magnitudes saturate anyway.  */
+	if (exp > 39)
+		return (s32) (sign * 0x7fffffff);
 	if (exp >= 0)
 		v <<= exp;
 	else
@@ -227,7 +231,20 @@ static s32 f32_to_q16(u32 bits)
  * NB: must be called in PROCESS context (the write path), where
  * capable() reflects the real caller — in a workqueue worker the creds
  * are root's and capable(CAP_SYS_ADMIN) is always true. */
+static bool gnuai_load_path_allowed_raw(const char *path);
+
 static bool gnuai_load_path_allowed(const char *path)
+{
+	if (capable(CAP_SYS_ADMIN))
+		return true;
+	return gnuai_load_path_allowed_raw(path);
+}
+
+/* Prefix + ".." check with NO capable() bypass: the workqueue worker
+ * always runs with root credentials, so gnuai_load_path_allowed() would
+ * allow everything there.  This raw variant is enforced again at open
+ * time in gnuai_load_nn() to close the check-to-open TOCTOU. */
+static bool gnuai_load_path_allowed_raw(const char *path)
 {
 	static const char * const whitelist[] = {
 		"/root/models/",
@@ -236,8 +253,6 @@ static bool gnuai_load_path_allowed(const char *path)
 	unsigned int i;
 	const char *p = path;
 
-	if (capable(CAP_SYS_ADMIN))
-		return true;
 	/* a bare prefix match is bypassable with "/lib/gnuai/../../etc/shadow":
 	 * reject ANY ".." path component before the prefix check */
 	while (*p) {
@@ -286,9 +301,20 @@ static int gnuai_load_nn(struct gnuai_neuron_dev *d, const char *path)
 	s32 *w;
 	ssize_t r;
 
-	f = filp_open(path, O_RDONLY, 0);
+	/* TOCTOU hardening: re-validate the path here, at open time
+	 * (no capable() bypass: the worker has root creds), refuse
+	 * symlinks, and require a root-owned file, so a swap inside a
+	 * whitelisted directory between the write-path check and this
+	 * open cannot load an arbitrary file as the model. */
+	if (!gnuai_load_path_allowed_raw(path))
+		return -EACCES;
+	f = filp_open(path, O_RDONLY | O_NOFOLLOW, 0);
 	if (IS_ERR(f))
 		return -ENOENT;
+	if (!uid_eq(file_inode(f)->i_uid, GLOBAL_ROOT_UID)) {
+		filp_close(f, NULL);
+		return -EACCES;
+	}
 	/* memory anti-flood: reject files > GNUAI_NN_FILE_MAX
 	 * before any allocation (otherwise each 'load' allocates 64 MiB). */
 	if (i_size_read(file_inode(f)) > GNUAI_NN_FILE_MAX) {

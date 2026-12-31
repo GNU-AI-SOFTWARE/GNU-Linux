@@ -130,7 +130,10 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	 * otherwise wait for at least one line.  Without this, a user-space
 	 * read loop (read until 0, like the Hurd node protocol) would block
 	 * forever on the empty fifo. */
-	if (kfifo_len(&ch->out) == 0) {
+	mutex_lock(&ch->lock);
+	avail = kfifo_len(&ch->out);
+	mutex_unlock(&ch->lock);
+	if (avail == 0) {
 		if (*ppos > 0)
 			return 0;
 		/* O_NONBLOCK must not sleep: report -EAGAIN instead */
