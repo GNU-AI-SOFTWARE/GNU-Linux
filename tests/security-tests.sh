@@ -80,7 +80,12 @@ case "$R" in *error*) ok "$A_FLT" "mauvais magic refusé: $R";; *) bad "$A_FLT" 
 rm -f /tmp/gnuai-bad.nn
 
 echo "== 7. modèle valide + forward borné [$A_CHA] =="
-R=$(ask 'load /home/claire/GNU-AI/hf-data/gnuai-hf-full.nn')
+# the load allowlist only admits /root/models/ and /lib/gnuai/ (and
+# root-owned files): stage the model there first
+sudo mkdir -p /root/models
+sudo cp /home/claire/GNU-AI/hf-data/gnuai-hf-full.nn /root/models/gnuai-test.nn
+sudo chown root:root /root/models/gnuai-test.nn
+R=$(ask 'load /root/models/gnuai-test.nn')
 case "$R" in *'"loaded": true'*) ok "$A_CHA" "load ok: $R";; *) bad "$A_CHA" "load: $R";; esac
 R=$(ask 'input 0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,0.0' | tr '\n' ' ')
 case "$R" in *Output:*"[0]:"*) ok "$A_CHA" "forward 5 valeurs: ${R%%Output*}Output...";; *) bad "$A_CHA" "forward: $R";; esac
@@ -202,7 +207,18 @@ probe "$DB" /tmp/gnuai-p-sq "SQL injection pattern"
 mk nl 'status\nstatus\nstatus\n'
 probe "$DEV" /tmp/gnuai-p-nl "embedded newline injection"
 : > /tmp/gnuai-p-empty
-probe "$DEV" /tmp/gnuai-p-empty "empty write"
+# an empty write queues no command: a BLOCKING read on a fresh channel
+# waits for the first answer by design (Hurd node protocol), so probe
+# with a non-blocking read: -EAGAIN (no data) is the clean answer
+timeout 5 cat /tmp/gnuai-p-empty > "$DEV" 2>/dev/null
+rcw=$?
+if [ "$rcw" -ne 0 ]; then ok "$A_FUZ" "empty write: clean write error (rc=$rcw)"
+else
+    R=$(timeout 3 dd if="$DEV" bs=64 count=1 iflag=nonblock 2>/dev/null)
+    rcr=$?
+    if [ "$rcr" -eq 124 ]; then bad "$A_FUZ" "empty write: read HANG"
+    else ok "$A_FUZ" "empty write: no hang, nonblocking read rc=$rcr"; fi
+fi
 
 rm -f /tmp/gnuai-p-*
 

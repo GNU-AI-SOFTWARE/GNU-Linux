@@ -136,6 +136,14 @@ ssize_t gnuai_ch_read(struct file *f, char __user *ubuf, size_t count,
 	if (avail == 0) {
 		if (*ppos > 0)
 			return 0;
+		/* a zero-length write queues no answer: EOF, not a hang */
+		mutex_lock(&ch->lock);
+		if (ch->empty_write) {
+			ch->empty_write = false;
+			mutex_unlock(&ch->lock);
+			return 0;
+		}
+		mutex_unlock(&ch->lock);
 		/* O_NONBLOCK must not sleep: report -EAGAIN instead */
 		if (f->f_flags & O_NONBLOCK)
 			return -EAGAIN;
@@ -274,8 +282,15 @@ ssize_t gnuai_ch_write_kern(struct file *f, const char *kbuf, size_t count,
 
 	if (!ch || !kbuf)
 		return -EINVAL;
-	if (count == 0)
+	if (count == 0) {
+		/* empty write: no command, but the reader must not hang —
+		 * flag it so the next read returns EOF */
+		mutex_lock(&ch->lock);
+		ch->empty_write = true;
+		mutex_unlock(&ch->lock);
+		wake_up_interruptible(&ch->wq);
 		return 0;
+	}
 	if (count > GNUAI_LINE_MAX)
 		return -EMSGSIZE;
 	/* CPU anti-flood: token bucket, GNUAI_WRITE_RPS writes/s max. */

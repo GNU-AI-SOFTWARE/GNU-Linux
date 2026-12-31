@@ -28,6 +28,9 @@ struct gnuai_channel {
 	/* CPU anti-flood: token bucket (GNUAI_WRITE_RPS / s) */
 	u64		rl_window_start;
 	unsigned int	rl_tokens;
+	/* set by a zero-length write: the next read must return EOF (0)
+	 * instead of blocking forever on the empty out fifo */
+	bool		empty_write;
 };
 
 /* Common prefix of every /dev/gnuai-* device: embedding it first in the
